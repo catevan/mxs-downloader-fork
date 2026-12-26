@@ -20,7 +20,64 @@ from core import (
 )
 
 # --- 基础配置 ---
-st.set_page_config(page_title="NAS 漫画批量下载助手", page_icon="📚", layout="wide")
+st.set_page_config(
+    page_title="NAS 漫画批量下载助手",
+    page_icon="📚",
+    layout="wide",
+    initial_sidebar_state="auto",
+)
+
+# --- 手机 / 平板浏览器响应式样式优化 ---
+st.markdown(
+    """
+    <style>
+    /* 防止 iOS Safari 点击输入框时自动放大页面 */
+    input, textarea, select {
+        font-size: 16px !important;
+    }
+
+    /* 触控友好的按钮与表单最小高度 */
+    .stButton > button {
+        min-height: 44px;
+        border-radius: 8px;
+    }
+
+    /* 标签页在窄屏支持横向平滑滑动，避免折行挤压 */
+    .stTabs [data-baseweb="tab-list"] {
+        overflow-x: auto;
+        flex-wrap: nowrap;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+    }
+    .stTabs [data-baseweb="tab-list"]::-webkit-scrollbar {
+        display: none;
+    }
+    .stTabs [data-baseweb="tab"] {
+        white-space: nowrap;
+        flex-shrink: 0;
+        padding: 0.5rem 0.9rem;
+    }
+
+    /* 平板及手机端紧凑布局 */
+    @media (max-width: 768px) {
+        .block-container {
+            padding: 1rem 0.75rem 2.5rem !important;
+        }
+        h1 {
+            font-size: 1.45rem !important;
+            line-height: 1.3 !important;
+        }
+        h2, h3 {
+            font-size: 1.15rem !important;
+        }
+        .stButton > button {
+            width: 100%;
+        }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 DOWNLOAD_ROOT = "downloads"
 TASK_HISTORY_FILE = os.path.join(DOWNLOAD_ROOT, ".task_history.json")
