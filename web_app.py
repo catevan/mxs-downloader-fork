@@ -1,79 +1,320 @@
 # -*- coding: utf-8 -*-
+import json
 import os
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from urllib.parse import urljoin
 
 import streamlit as st
 
-from core import (
-    ChapterResult,
-    build_headers,
-    download_chapter,
-    download_cover,
-    fetch_manga_info,
-    package_manga,
-)
+from core import ChapterResult, download_manga
 
 # --- 基础配置 ---
 st.set_page_config(page_title="NAS 漫画批量下载助手", page_icon="📚", layout="wide")
 
 DOWNLOAD_ROOT = "downloads"
-
-if "stop_batch" not in st.session_state:
-    st.session_state.stop_batch = False
+TASK_HISTORY_FILE = os.path.join(DOWNLOAD_ROOT, ".task_history.json")
 
 
-def run_manga_download(
-    target_url: str,
-    chapter_threads: int,
-    img_threads: int,
-    save_cover: bool,
-    archive_fmt: str,
-    progress_callback=None,
-) -> tuple[str, list[ChapterResult], str | None]:
-    """解析并并发下载单本漫画，返回 (标题, 章节结果列表, 打包路径)。"""
-    info = fetch_manga_info(target_url)
-    manga_dir = os.path.join(DOWNLOAD_ROOT, info.title)
-    os.makedirs(manga_dir, exist_ok=True)
+@dataclass
+class TaskRecord:
+    task_id: str
+    kind: str  # "single" | "batch"
+    label: str
+    status: str = "queued"  # queued | running | completed | partial | failed | cancelled | interrupted
+    progress: float = 0.0
+    detail: str = "等待执行..."
+    logs: list[str] = field(default_factory=list)
+    created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    updated_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
-    if save_cover:
-        download_cover(info.cover_url, manga_dir, referer=info.url)
 
-    headers = build_headers(referer=info.url)
-    total_chapters = len(info.chapter_urls)
-    pad_width = max(3, len(str(total_chapters)))
-    results: list[ChapterResult] = []
+class BackgroundTaskManager:
+    """进程级后台任务调度器，支持断点持久化与浏览器刷新重连。"""
 
-    with ThreadPoolExecutor(max_workers=chapter_threads) as executor:
-        futures = {
-            executor.submit(
-                download_chapter,
-                c_url,
-                idx,
-                os.path.join(manga_dir, f"{idx:0{pad_width}d}"),
-                headers,
-                img_threads,
-            ): idx
-            for idx, c_url in enumerate(info.chapter_urls, start=1)
-        }
+    def __init__(self, history_path: str) -> None:
+        self._history_path = history_path
+        self._lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="manga-bg")
+        self._stop_events: dict[str, threading.Event] = {}
+        self._tasks: dict[str, TaskRecord] = self._load_history()
 
-        done = 0
-        for future in as_completed(futures):
-            res = future.result()
-            results.append(res)
-            done += 1
-            if progress_callback:
-                progress_callback(done, total_chapters, res)
+    def _load_history(self) -> dict[str, TaskRecord]:
+        if not os.path.exists(self._history_path):
+            return {}
+        try:
+            with open(self._history_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            tasks: dict[str, TaskRecord] = {}
+            for item in raw:
+                rec = TaskRecord(**item)
+                if rec.status in ("queued", "running"):
+                    rec.status = "interrupted"
+                    rec.detail = "服务重启导致任务中断，可重新提交以增量续传"
+                tasks[rec.task_id] = rec
+            return tasks
+        except Exception:
+            return {}
 
-    results.sort(key=lambda r: r.chapter_idx)
+    def _save_history_locked(self) -> None:
+        os.makedirs(os.path.dirname(self._history_path), exist_ok=True)
+        tmp_path = f"{self._history_path}.part"
+        # 仅保留最近 50 条任务记录
+        ordered = list(self._tasks.values())[-50:]
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump([asdict(t) for t in ordered], f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, self._history_path)
 
-    archive_path = None
-    if archive_fmt != "不打包":
-        archive_path = package_manga(manga_dir, output_dir=DOWNLOAD_ROOT, fmt=archive_fmt.lower())
+    def _update_task(
+        self,
+        task_id: str,
+        *,
+        status: str | None = None,
+        progress: float | None = None,
+        detail: str | None = None,
+        log: str | None = None,
+    ) -> None:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec:
+                return
+            if status is not None:
+                rec.status = status
+            if progress is not None:
+                rec.progress = max(0.0, min(1.0, progress))
+            if detail is not None:
+                rec.detail = detail
+            if log is not None:
+                rec.logs.append(log)
+                if len(rec.logs) > 200:
+                    rec.logs = rec.logs[-200:]
+            rec.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._save_history_locked()
 
-    return info.title, results, archive_path
+    def submit_single(
+        self,
+        target_url: str,
+        c_threads: int,
+        i_threads: int,
+        save_cover: bool,
+        archive_fmt: str,
+        incremental: bool,
+    ) -> str:
+        task_id = uuid.uuid4().hex[:8]
+        stop_event = threading.Event()
+        rec = TaskRecord(task_id=task_id, kind="single", label=f"单本: {target_url}")
 
+        with self._lock:
+            self._tasks[task_id] = rec
+            self._stop_events[task_id] = stop_event
+            self._save_history_locked()
+
+        self._executor.submit(
+            self._run_single,
+            task_id,
+            target_url,
+            c_threads,
+            i_threads,
+            save_cover,
+            archive_fmt,
+            incremental,
+            stop_event,
+        )
+        return task_id
+
+    def _run_single(
+        self,
+        task_id: str,
+        target_url: str,
+        c_threads: int,
+        i_threads: int,
+        save_cover: bool,
+        archive_fmt: str,
+        incremental: bool,
+        stop_event: threading.Event,
+    ) -> None:
+        self._update_task(task_id, status="running", progress=0.0, detail="正在解析漫画目录...")
+        try:
+            def on_ch_done(done: int, total: int, res: ChapterResult) -> None:
+                tag = "⏭️ 跳过" if res.skipped else ("✅" if res.is_success else "⚠️")
+                self._update_task(
+                    task_id,
+                    progress=done / total if total else 1.0,
+                    detail=f"章节进度: {done}/{total} ({tag} 第 {res.chapter_idx} 章)",
+                )
+
+            title, results, archive_path = download_manga(
+                target_url=target_url,
+                download_root=DOWNLOAD_ROOT,
+                chapter_threads=c_threads,
+                img_threads=i_threads,
+                save_cover=save_cover,
+                incremental=incremental,
+                archive_fmt=archive_fmt,
+                stop_event=stop_event,
+                on_chapter_done=on_ch_done,
+            )
+
+            if stop_event.is_set():
+                self._update_task(task_id, status="cancelled", detail=f"《{title}》已手动停止")
+                return
+
+            failed = [r for r in results if not r.is_success]
+            skipped = sum(1 for r in results if r.skipped)
+            extra = f" | 已打包: {os.path.basename(archive_path)}" if archive_path else ""
+
+            if not failed:
+                self._update_task(
+                    task_id,
+                    status="completed",
+                    progress=1.0,
+                    detail=f"《{title}》完成（共 {len(results)} 章，增量跳过 {skipped} 章）{extra}",
+                )
+            else:
+                fail_logs = [
+                    f"第 {r.chapter_idx} 章: {r.error or f'成功 {r.succeeded_images}/{r.total_images}'}"
+                    for r in failed
+                ]
+                self._update_task(
+                    task_id,
+                    status="partial",
+                    progress=1.0,
+                    detail=f"《{title}》部分完成：{len(failed)}/{len(results)} 章异常{extra}",
+                    log="; ".join(fail_logs[:10]),
+                )
+        except Exception as exc:
+            self._update_task(task_id, status="failed", detail=f"失败: {exc}")
+
+    def submit_batch(
+        self,
+        base_site: str,
+        start_id: int,
+        end_id: int,
+        c_threads: int,
+        i_threads: int,
+        save_cover: bool,
+        archive_fmt: str,
+        incremental: bool,
+    ) -> str:
+        task_id = uuid.uuid4().hex[:8]
+        stop_event = threading.Event()
+        rec = TaskRecord(task_id=task_id, kind="batch", label=f"批量: ID {start_id} ~ {end_id}")
+
+        with self._lock:
+            self._tasks[task_id] = rec
+            self._stop_events[task_id] = stop_event
+            self._save_history_locked()
+
+        self._executor.submit(
+            self._run_batch,
+            task_id,
+            base_site,
+            start_id,
+            end_id,
+            c_threads,
+            i_threads,
+            save_cover,
+            archive_fmt,
+            incremental,
+            stop_event,
+        )
+        return task_id
+
+    def _run_batch(
+        self,
+        task_id: str,
+        base_site: str,
+        start_id: int,
+        end_id: int,
+        c_threads: int,
+        i_threads: int,
+        save_cover: bool,
+        archive_fmt: str,
+        incremental: bool,
+        stop_event: threading.Event,
+    ) -> None:
+        self._update_task(task_id, status="running", progress=0.0, detail="准备启动批量采集...")
+        total_books = end_id - start_id + 1
+
+        for idx, b_id in enumerate(range(start_id, end_id + 1)):
+            if stop_event.is_set():
+                self._update_task(task_id, status="cancelled", detail="批量任务已手动停止", log="⏹️ 任务中止")
+                return
+
+            book_url = urljoin(f"{base_site}/", f"book/{b_id}")
+            self._update_task(
+                task_id,
+                progress=idx / total_books,
+                detail=f"总体进度 {idx}/{total_books} | 正在处理 ID {b_id}",
+            )
+
+            try:
+                title, results, archive_path = download_manga(
+                    target_url=book_url,
+                    download_root=DOWNLOAD_ROOT,
+                    chapter_threads=c_threads,
+                    img_threads=i_threads,
+                    save_cover=save_cover,
+                    incremental=incremental,
+                    archive_fmt=archive_fmt,
+                    stop_event=stop_event,
+                )
+                failed = [r for r in results if not r.is_success]
+                skipped = sum(1 for r in results if r.skipped)
+                extra = f" | 打包: {os.path.basename(archive_path)}" if archive_path else ""
+                if not failed:
+                    msg = f"✅ ID {b_id} 《{title}》成功（{len(results)} 章，跳过 {skipped} 章）{extra}"
+                else:
+                    msg = f"⚠️ ID {b_id} 《{title}》部分完成（{len(failed)}/{len(results)} 章异常）{extra}"
+                self._update_task(task_id, progress=(idx + 1) / total_books, log=msg)
+            except ValueError as exc:
+                self._update_task(task_id, progress=(idx + 1) / total_books, log=f"⚠️ ID {b_id} 跳过: {exc}")
+            except Exception as exc:
+                self._update_task(task_id, progress=(idx + 1) / total_books, log=f"❌ ID {b_id} 出错: {exc}")
+
+            if idx < total_books - 1 and not stop_event.is_set():
+                time.sleep(2)
+
+        self._update_task(task_id, status="completed", progress=1.0, detail=f"批量任务完成（共 {total_books} 本）")
+
+    def cancel_task(self, task_id: str) -> None:
+        with self._lock:
+            ev = self._stop_events.get(task_id)
+            if ev:
+                ev.set()
+            rec = self._tasks.get(task_id)
+            if rec and rec.status == "queued":
+                rec.status = "cancelled"
+                rec.detail = "已取消排队"
+                self._save_history_locked()
+
+    def list_tasks(self) -> list[TaskRecord]:
+        with self._lock:
+            return [
+                TaskRecord(**{**asdict(t), "logs": list(t.logs)})
+                for t in reversed(list(self._tasks.values()))
+            ]
+
+    def clear_finished(self) -> None:
+        with self._lock:
+            self._tasks = {
+                tid: rec
+                for tid, rec in self._tasks.items()
+                if rec.status in ("queued", "running")
+            }
+            self._save_history_locked()
+
+
+@st.cache_resource
+def get_task_manager() -> BackgroundTaskManager:
+    return BackgroundTaskManager(TASK_HISTORY_FILE)
+
+
+manager = get_task_manager()
 
 # --- UI 界面 ---
 st.title("📚 NAS 漫画全自动采集系统")
@@ -82,51 +323,24 @@ st.sidebar.header("并发与输出设置")
 c_threads = st.sidebar.slider("同时下载章节数", 1, 5, 2)
 i_threads = st.sidebar.slider("每章并发图片数", 1, 10, 5)
 save_cover = st.sidebar.checkbox("同时下载封面", value=True)
+incremental = st.sidebar.checkbox("启用增量更新（跳过已完成章节）", value=True)
 archive_fmt = st.sidebar.selectbox("完成后打包格式", ["不打包", "CBZ", "ZIP"], index=0)
 base_site = st.sidebar.text_input("批量模式站点前缀", value="https://mxs12.cc").rstrip("/")
+auto_refresh = st.sidebar.checkbox("运行中自动刷新进度（每 2 秒）", value=True)
 
 tab1, tab2 = st.tabs(["🎯 单本下载", "📦 批量全自动采集"])
 
 # --- 模式1：单本下载 ---
 with tab1:
     url_input = st.text_input("输入漫画目录页链接", placeholder="https://mxs12.cc/book/900")
-    if st.button("立即开始", type="primary"):
+    if st.button("加入后台队列", type="primary"):
         if not url_input.strip():
             st.warning("请输入有效的漫画目录页链接")
         else:
-            status_box = st.empty()
-            pb = st.progress(0)
-            st_text = st.empty()
-
-            def on_chapter_done(done: int, total: int, _res: ChapterResult) -> None:
-                pb.progress(done / total)
-                st_text.text(f"章节进度: {done}/{total}")
-
-            try:
-                status_box.info("正在解析目录页...")
-                title, results, archive_path = run_manga_download(
-                    url_input.strip(),
-                    c_threads,
-                    i_threads,
-                    save_cover,
-                    archive_fmt,
-                    progress_callback=on_chapter_done,
-                )
-                status_box.markdown(f"漫画：**《{title}》**")
-
-                failed = [r for r in results if not r.is_success]
-                if not failed:
-                    st.success(f"《{title}》全部 {len(results)} 章下载完成！")
-                else:
-                    st.warning(f"《{title}》下载完成，但有 {len(failed)}/{len(results)} 章存在缺失：")
-                    for r in failed:
-                        detail = r.error or f"成功 {r.succeeded_images}/{r.total_images} 张"
-                        st.write(f"- 第 {r.chapter_idx} 章: {detail}")
-
-                if archive_path:
-                    st.info(f"已生成压缩包: `{archive_path}`")
-            except Exception as exc:
-                st.error(f"发生错误: {exc}")
+            tid = manager.submit_single(
+                url_input.strip(), c_threads, i_threads, save_cover, archive_fmt, incremental
+            )
+            st.success(f"已提交后台任务 `{tid}`，即使刷新或关闭页面也会继续在服务端运行。")
 
 # --- 模式2：批量采集 ---
 with tab2:
@@ -137,56 +351,62 @@ with tab2:
     with col2:
         end_id = st.number_input("结束 ID", value=905, min_value=1)
 
-    btn_col1, btn_col2 = st.columns([1, 1])
-    start_batch = btn_col1.button("启动批量采集任务", type="primary")
-    if btn_col2.button("停止批量任务"):
-        st.session_state.stop_batch = True
-
-    if start_batch:
-        st.session_state.stop_batch = False
+    if st.button("提交批量采集任务", type="primary"):
         if start_id > end_id:
             st.error("起始 ID 必须小于或等于结束 ID")
         else:
-            main_pb = st.progress(0)
-            main_status = st.empty()
-            log_area = st.container()
+            tid = manager.submit_batch(
+                base_site,
+                int(start_id),
+                int(end_id),
+                c_threads,
+                i_threads,
+                save_cover,
+                archive_fmt,
+                incremental,
+            )
+            st.success(f"已提交批量后台任务 `{tid}`。")
 
-            total_books = int(end_id - start_id + 1)
-            for idx, b_id in enumerate(range(int(start_id), int(end_id) + 1)):
-                if st.session_state.stop_batch:
-                    with log_area:
-                        st.warning("⏹️ 批量任务已被手动停止。")
-                    break
+# --- 后台任务监控面板 ---
+st.divider()
+head_col1, head_col2, head_col3 = st.columns([4, 1, 1])
+head_col1.subheader("📋 后台任务队列与持久化记录")
+if head_col2.button("🔄 手动刷新"):
+    st.rerun()
+if head_col3.button("🧹 清理已结束"):
+    manager.clear_finished()
+    st.rerun()
 
-                book_url = urljoin(f"{base_site}/", f"book/{b_id}")
-                main_status.markdown(f"**总体进度:** {idx}/{total_books} | **当前分析:** ID {b_id}")
+tasks = manager.list_tasks()
+has_active = any(t.status in ("queued", "running") for t in tasks)
 
-                try:
-                    title, results, archive_path = run_manga_download(
-                        book_url,
-                        c_threads,
-                        i_threads,
-                        save_cover,
-                        archive_fmt,
-                    )
-                    failed = [r for r in results if not r.is_success]
-                    with log_area:
-                        if not failed:
-                            msg = f"✅ ID {b_id} 《{title}》下载成功（{len(results)} 章）。"
-                        else:
-                            msg = f"⚠️ ID {b_id} 《{title}》部分完成（{len(failed)}/{len(results)} 章异常）。"
-                        if archive_path:
-                            msg += f" 已打包: `{os.path.basename(archive_path)}`"
-                        st.write(msg)
-                except ValueError as exc:
-                    with log_area:
-                        st.write(f"⚠️ ID {b_id} 跳过: {exc}")
-                except Exception as exc:
-                    with log_area:
-                        st.write(f"❌ ID {b_id} 出错: {exc}")
+if not tasks:
+    st.info("暂无后台任务记录。")
+else:
+    STATUS_BADGE = {
+        "queued": "🕒 排队中",
+        "running": "🚀 运行中",
+        "completed": "✅ 已完成",
+        "partial": "⚠️ 部分完成",
+        "failed": "❌ 失败",
+        "cancelled": "⏹️ 已停止",
+        "interrupted": "🔌 服务重启中断",
+    }
+    for t in tasks:
+        badge = STATUS_BADGE.get(t.status, t.status)
+        with st.container(border=True):
+            c1, c2 = st.columns([5, 1])
+            c1.markdown(f"**{badge}** | `{t.task_id}` | {t.label}")
+            c1.caption(f"{t.detail}（更新于 {t.updated_at}）")
+            if t.status in ("queued", "running"):
+                if c2.button("⏹️ 停止", key=f"stop_{t.task_id}"):
+                    manager.cancel_task(t.task_id)
+                    st.rerun()
+            st.progress(t.progress)
+            if t.logs:
+                with st.expander(f"查看执行日志（最近 {len(t.logs)} 条）", expanded=(t.status == "running")):
+                    st.text("\n".join(t.logs[-30:]))
 
-                main_pb.progress((idx + 1) / total_books)
-                time.sleep(2)
-
-            if not st.session_state.stop_batch:
-                st.success("所有批量任务已完成！")
+if has_active and auto_refresh:
+    time.sleep(2)
+    st.rerun()
