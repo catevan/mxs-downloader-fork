@@ -1,10 +1,10 @@
-version: '3.8'
-
 services:
   manga-app:
     build: .
     image: manga-web-nas:v2
     container_name: manga_nas_service
+    # 如在 NAS 上遇到文件属主为 root 的权限问题，可取消下行注释并替换为宿主机 UID:GID
+    # user: "1000:1000"
     ports:
       - "8501:8501"
     volumes:
