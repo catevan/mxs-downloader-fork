@@ -11,7 +11,7 @@ from urllib.parse import urljoin
 
 import streamlit as st
 
-from core import ChapterResult, download_manga
+from core import ChapterResult, download_manga, scan_local_manga
 
 # --- 基础配置 ---
 st.set_page_config(page_title="NAS 漫画批量下载助手", page_icon="📚", layout="wide")
@@ -281,6 +281,100 @@ class BackgroundTaskManager:
 
         self._update_task(task_id, status="completed", progress=1.0, detail=f"批量任务完成（共 {total_books} 本）")
 
+    def submit_update_check(
+        self,
+        manga_items: list[dict],
+        c_threads: int,
+        i_threads: int,
+        save_cover: bool,
+        archive_fmt: str,
+    ) -> str:
+        task_id = uuid.uuid4().hex[:8]
+        stop_event = threading.Event()
+        rec = TaskRecord(task_id=task_id, kind="update", label=f"追更检查: 共 {len(manga_items)} 本")
+
+        with self._lock:
+            self._tasks[task_id] = rec
+            self._stop_events[task_id] = stop_event
+            self._save_history_locked()
+
+        self._executor.submit(
+            self._run_update_check,
+            task_id,
+            manga_items,
+            c_threads,
+            i_threads,
+            save_cover,
+            archive_fmt,
+            stop_event,
+        )
+        return task_id
+
+    def _run_update_check(
+        self,
+        task_id: str,
+        manga_items: list[dict],
+        c_threads: int,
+        i_threads: int,
+        save_cover: bool,
+        archive_fmt: str,
+        stop_event: threading.Event,
+    ) -> None:
+        self._update_task(task_id, status="running", progress=0.0, detail="开始扫描已下载漫画更新...")
+        total_books = len(manga_items)
+        updated_books = 0
+
+        for idx, item in enumerate(manga_items):
+            if stop_event.is_set():
+                self._update_task(task_id, status="cancelled", detail="追更任务已手动停止", log="⏹️ 任务中止")
+                return
+
+            title_hint = item.get("title", "未知漫画")
+            book_url = item["url"]
+            self._update_task(
+                task_id,
+                progress=idx / total_books if total_books else 1.0,
+                detail=f"检查进度 {idx}/{total_books} | 正在检查《{title_hint}》",
+            )
+
+            try:
+                title, results, archive_path = download_manga(
+                    target_url=book_url,
+                    download_root=DOWNLOAD_ROOT,
+                    chapter_threads=c_threads,
+                    img_threads=i_threads,
+                    save_cover=save_cover,
+                    incremental=True,
+                    archive_fmt=archive_fmt,
+                    stop_event=stop_event,
+                )
+                downloaded_now = sum(1 for r in results if not r.skipped and r.is_success)
+                failed = [r for r in results if not r.is_success]
+                skipped = sum(1 for r in results if r.skipped)
+
+                if downloaded_now > 0:
+                    updated_books += 1
+                    extra = f" | 已重打包: {os.path.basename(archive_path)}" if archive_path else ""
+                    msg = f"🆕 《{title}》新增/补下 {downloaded_now} 章（跳过 {skipped} 章）{extra}"
+                elif failed:
+                    msg = f"⚠️ 《{title}》有 {len(failed)} 章下载异常"
+                else:
+                    msg = f"✔️ 《{title}》已是最新（共 {skipped} 章）"
+
+                self._update_task(task_id, progress=(idx + 1) / total_books, log=msg)
+            except Exception as exc:
+                self._update_task(task_id, progress=(idx + 1) / total_books, log=f"❌ 《{title_hint}》检查失败: {exc}")
+
+            if idx < total_books - 1 and not stop_event.is_set():
+                time.sleep(1.5)
+
+        self._update_task(
+            task_id,
+            status="completed",
+            progress=1.0,
+            detail=f"追更检查完成（共检查 {total_books} 本，发现更新 {updated_books} 本）",
+        )
+
     def cancel_task(self, task_id: str) -> None:
         with self._lock:
             ev = self._stop_events.get(task_id)
@@ -328,7 +422,7 @@ archive_fmt = st.sidebar.selectbox("完成后打包格式", ["不打包", "CBZ",
 base_site = st.sidebar.text_input("批量模式站点前缀", value="https://mxs12.cc").rstrip("/")
 auto_refresh = st.sidebar.checkbox("运行中自动刷新进度（每 2 秒）", value=True)
 
-tab1, tab2 = st.tabs(["🎯 单本下载", "📦 批量全自动采集"])
+tab1, tab2, tab3 = st.tabs(["🎯 单本下载", "📦 批量全自动采集", "🔄 追更检查"])
 
 # --- 模式1：单本下载 ---
 with tab1:
@@ -366,6 +460,30 @@ with tab2:
                 incremental,
             )
             st.success(f"已提交批量后台任务 `{tid}`。")
+
+# --- 模式3：追更检查 ---
+with tab3:
+    local_manga = scan_local_manga(DOWNLOAD_ROOT)
+    if not local_manga:
+        st.info("暂未扫描到带 `.mxs_meta.json` 的已下载漫画。使用当前版本下载一次漫画后，会自动记录原链接以便后续一键追更。")
+    else:
+        st.write(f"共扫描到 **{len(local_manga)}** 本可追踪更新的本地漫画：")
+        selected_titles = st.multiselect(
+            "选择要检查更新的漫画（默认全选）",
+            options=[m["title"] for m in local_manga],
+            default=[m["title"] for m in local_manga],
+        )
+        selected_items = [m for m in local_manga if m["title"] in selected_titles]
+
+        if st.button("🚀 一键检查更新并增量下载", type="primary", disabled=not selected_items):
+            tid = manager.submit_update_check(
+                selected_items, c_threads, i_threads, save_cover, archive_fmt
+            )
+            st.success(f"已提交追更后台任务 `{tid}`（共 {len(selected_items)} 本）。")
+
+        with st.expander("查看本地已追踪漫画列表", expanded=False):
+            for m in local_manga:
+                st.write(f"- **《{m['title']}》** — 已缓存 {m['completed_count']} 章 (`{m['url']}`)")
 
 # --- 后台任务监控面板 ---
 st.divider()

@@ -176,6 +176,29 @@ def save_manga_meta(manga_dir: str, meta: dict) -> None:
     os.replace(tmp_path, meta_path)
 
 
+def scan_local_manga(download_root: str = "downloads") -> list[dict]:
+    """Scan download_root for manga directories that have .mxs_meta.json with a source URL."""
+    if not os.path.isdir(download_root):
+        return []
+    found: list[dict] = []
+    for entry in sorted(os.listdir(download_root)):
+        manga_dir = os.path.join(download_root, entry)
+        if not os.path.isdir(manga_dir):
+            continue
+        meta = load_manga_meta(manga_dir)
+        url = meta.get("url")
+        if isinstance(url, str) and url.strip():
+            found.append(
+                {
+                    "title": meta.get("title") or entry,
+                    "url": url.strip(),
+                    "manga_dir": manga_dir,
+                    "completed_count": len(meta.get("completed_chapters", {})),
+                }
+            )
+    return found
+
+
 def _is_chapter_cached(chapter_url: str, save_dir: str, meta: dict) -> tuple[bool, int]:
     """Check whether a chapter is recorded as completed and its files exist locally."""
     entry = meta.get("completed_chapters", {}).get(chapter_url)
