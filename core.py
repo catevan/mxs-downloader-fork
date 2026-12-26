@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Shared core logic for fetching, downloading, and packaging manga."""
+"""Shared core logic for fetching, downloading, incremental tracking, and packaging manga."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -24,6 +25,7 @@ DEFAULT_USER_AGENT = (
 )
 
 KNOWN_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
+META_FILENAME = ".mxs_meta.json"
 
 _CONTENT_TYPE_EXT = {
     "image/jpeg": ".jpg",
@@ -52,10 +54,12 @@ class ChapterResult:
     """Download outcome for a single chapter."""
 
     chapter_idx: int
+    chapter_url: str
     save_dir: str
     total_images: int
     succeeded_images: int
     failed_images: int
+    skipped: bool = False
     error: str | None = None
 
     @property
@@ -107,6 +111,23 @@ def _make_soup(html: str) -> BeautifulSoup:
         return BeautifulSoup(html, "html.parser")
 
 
+def is_valid_image_header(data: bytes) -> bool:
+    """Verify magic bytes of common image formats to reject HTML error/anti-hotlink pages."""
+    if len(data) < 4:
+        return False
+    if data.startswith(b"\xff\xd8\xff"):  # JPEG
+        return True
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):  # PNG
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")):  # GIF
+        return True
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":  # WebP
+        return True
+    if len(data) >= 12 and data[4:8] == b"ftyp":  # AVIF / HEIF
+        return True
+    return False
+
+
 def infer_image_ext(img_url: str, content_type: str | None = None) -> str:
     """Infer file extension from Content-Type header or URL path."""
     if content_type:
@@ -128,6 +149,50 @@ def _find_existing_image(save_path_no_ext: str) -> str | None:
         if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
             return candidate
     return None
+
+
+def load_manga_meta(manga_dir: str) -> dict:
+    """Load incremental download metadata from .mxs_meta.json."""
+    meta_path = os.path.join(manga_dir, META_FILENAME)
+    if not os.path.exists(meta_path):
+        return {"completed_chapters": {}}
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("completed_chapters"), dict):
+            return data
+    except Exception:
+        pass
+    return {"completed_chapters": {}}
+
+
+def save_manga_meta(manga_dir: str, meta: dict) -> None:
+    """Atomically save incremental download metadata to .mxs_meta.json."""
+    os.makedirs(manga_dir, exist_ok=True)
+    meta_path = os.path.join(manga_dir, META_FILENAME)
+    tmp_path = f"{meta_path}.part"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, meta_path)
+
+
+def _is_chapter_cached(chapter_url: str, save_dir: str, meta: dict) -> tuple[bool, int]:
+    """Check whether a chapter is recorded as completed and its files exist locally."""
+    entry = meta.get("completed_chapters", {}).get(chapter_url)
+    if not entry or not os.path.isdir(save_dir):
+        return False, 0
+    expected_count = int(entry.get("total_images", 0))
+    if expected_count <= 0:
+        return False, 0
+    existing_images = [
+        name
+        for name in os.listdir(save_dir)
+        if name.lower().endswith(KNOWN_IMAGE_EXTS)
+        and os.path.getsize(os.path.join(save_dir, name)) > 0
+    ]
+    if len(existing_images) >= expected_count:
+        return True, expected_count
+    return False, 0
 
 
 def fetch_manga_info(target_url: str, timeout: int = 15) -> MangaInfo:
@@ -174,7 +239,7 @@ def download_image(
     timeout: int = 15,
     pool_size: int = 20,
 ) -> bool:
-    """Download a single image atomically via a .part temp file with retries."""
+    """Download a single image atomically via a .part temp file with magic-byte & size checks."""
     if _find_existing_image(save_path_no_ext):
         return True
 
@@ -194,11 +259,24 @@ def download_image(
                 expected_bytes = int(expected_len) if expected_len and expected_len.isdigit() else None
 
                 written = 0
+                header_buf = bytearray()
+                header_checked = False
+
                 with open(tmp_path, "wb") as f:
                     for chunk in r.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                            written += len(chunk)
+                        if not chunk:
+                            continue
+                        if not header_checked:
+                            header_buf.extend(chunk)
+                            if len(header_buf) >= 12:
+                                if not is_valid_image_header(bytes(header_buf[:12])):
+                                    raise ValueError("Invalid image magic bytes")
+                                header_checked = True
+                        f.write(chunk)
+                        written += len(chunk)
+
+                if not header_checked and not is_valid_image_header(bytes(header_buf)):
+                    raise ValueError("Invalid or empty image payload")
 
                 if written == 0 or (expected_bytes is not None and written < expected_bytes):
                     raise IOError(f"Incomplete download: {written}/{expected_bytes} bytes")
@@ -262,10 +340,10 @@ def download_chapter(
                 time.sleep(min(2 ** attempt, 8))
 
     if last_error is not None:
-        return ChapterResult(chapter_idx, save_dir, 0, 0, 0, error=last_error)
+        return ChapterResult(chapter_idx, chapter_url, save_dir, 0, 0, 0, error=last_error)
 
     if not img_urls:
-        return ChapterResult(chapter_idx, save_dir, 0, 0, 0, error="未解析到图片")
+        return ChapterResult(chapter_idx, chapter_url, save_dir, 0, 0, 0, error="未解析到图片")
 
     succeeded = 0
     failed = 0
@@ -299,11 +377,102 @@ def download_chapter(
 
     return ChapterResult(
         chapter_idx=chapter_idx,
+        chapter_url=chapter_url,
         save_dir=save_dir,
         total_images=len(img_urls),
         succeeded_images=succeeded,
         failed_images=failed,
     )
+
+
+def download_manga(
+    target_url: str,
+    download_root: str = "downloads",
+    chapter_threads: int = 2,
+    img_threads: int = 5,
+    save_cover: bool = True,
+    incremental: bool = True,
+    archive_fmt: str = "none",
+    stop_event: threading.Event | None = None,
+    on_chapter_done: Callable[[int, int, ChapterResult], None] | None = None,
+) -> tuple[str, list[ChapterResult], str | None]:
+    """Download an entire manga with optional incremental chapter skipping and packaging."""
+    info = fetch_manga_info(target_url)
+    manga_dir = os.path.join(download_root, info.title)
+    os.makedirs(manga_dir, exist_ok=True)
+
+    if save_cover:
+        download_cover(info.cover_url, manga_dir, referer=info.url)
+
+    meta = load_manga_meta(manga_dir) if incremental else {"completed_chapters": {}}
+    meta["title"] = info.title
+    meta["url"] = info.url
+
+    headers = build_headers(referer=info.url)
+    total_chapters = len(info.chapter_urls)
+    pad_width = max(3, len(str(total_chapters)))
+    results: list[ChapterResult] = []
+    pending: list[tuple[int, str, str]] = []
+
+    for idx, c_url in enumerate(info.chapter_urls, start=1):
+        folder_name = f"{idx:0{pad_width}d}"
+        save_dir = os.path.join(manga_dir, folder_name)
+        if incremental:
+            cached, total_imgs = _is_chapter_cached(c_url, save_dir, meta)
+            if cached:
+                res = ChapterResult(
+                    chapter_idx=idx,
+                    chapter_url=c_url,
+                    save_dir=save_dir,
+                    total_images=total_imgs,
+                    succeeded_images=total_imgs,
+                    failed_images=0,
+                    skipped=True,
+                )
+                results.append(res)
+                if on_chapter_done:
+                    on_chapter_done(len(results), total_chapters, res)
+                continue
+        pending.append((idx, c_url, save_dir))
+
+    if pending and not (stop_event and stop_event.is_set()):
+        with ThreadPoolExecutor(max_workers=chapter_threads) as executor:
+            futures = {
+                executor.submit(
+                    download_chapter,
+                    c_url,
+                    idx,
+                    save_dir,
+                    headers,
+                    img_threads,
+                ): (idx, c_url, save_dir)
+                for idx, c_url, save_dir in pending
+            }
+            for future in as_completed(futures):
+                if stop_event and stop_event.is_set():
+                    for f in futures:
+                        f.cancel()
+                    break
+                res = future.result()
+                results.append(res)
+                if incremental and res.is_success:
+                    meta.setdefault("completed_chapters", {})[res.chapter_url] = {
+                        "index": res.chapter_idx,
+                        "dir": os.path.basename(res.save_dir),
+                        "total_images": res.total_images,
+                    }
+                    save_manga_meta(manga_dir, meta)
+                if on_chapter_done:
+                    on_chapter_done(len(results), total_chapters, res)
+
+    results.sort(key=lambda r: r.chapter_idx)
+
+    archive_path = None
+    if archive_fmt and archive_fmt.lower() not in ("none", "不打包"):
+        if not (stop_event and stop_event.is_set()):
+            archive_path = package_manga(manga_dir, output_dir=download_root, fmt=archive_fmt.lower())
+
+    return info.title, results, archive_path
 
 
 def package_manga(folder_path: str, output_dir: str | None = None, fmt: str = "zip") -> str:
@@ -323,7 +492,7 @@ def package_manga(folder_path: str, output_dir: str | None = None, fmt: str = "z
     with zipfile.ZipFile(tmp_archive, "w", zipfile.ZIP_DEFLATED) as zipf:
         for root, _, files in os.walk(folder_path):
             for file in sorted(files):
-                if file.endswith(".part"):
+                if file.endswith(".part") or file == META_FILENAME:
                     continue
                 abs_path = os.path.join(root, file)
                 rel_path = os.path.relpath(abs_path, os.path.dirname(folder_path))

@@ -11,7 +11,10 @@ from core import (
     download_chapter,
     download_cover,
     fetch_manga_info,
+    load_manga_meta,
     package_manga,
+    save_manga_meta,
+    _is_chapter_cached,
 )
 
 # 控制台颜色
@@ -58,6 +61,11 @@ def parse_args() -> argparse.Namespace:
         default="zip",
         help="下载完成后打包格式（默认 zip）",
     )
+    parser.add_argument(
+        "--no-incremental",
+        action="store_true",
+        help="禁用增量更新，强制重新检查所有章节",
+    )
     return parser.parse_args()
 
 
@@ -85,13 +93,26 @@ def main() -> None:
     if download_cover(info.cover_url, manga_dir, referer=info.url):
         print(f"{GREEN}[+]{RESET} 封面已保存至 {os.path.join(manga_dir, 'cover.*')}")
 
+    incremental = not args.no_incremental
+    meta = load_manga_meta(manga_dir) if incremental else {"completed_chapters": {}}
+    meta["title"] = info.title
+    meta["url"] = info.url
+
     headers = build_headers(referer=info.url)
     pad_width = max(3, len(str(len(info.chapter_urls))))
     failed_chapters: list[tuple[int, str]] = []
+    skipped_count = 0
 
     for idx, chapter_url in enumerate(info.chapter_urls, start=1):
         folder_name = f"{idx:0{pad_width}d}"
         save_dir = os.path.join(manga_dir, folder_name)
+
+        if incremental:
+            cached, total_imgs = _is_chapter_cached(chapter_url, save_dir, meta)
+            if cached:
+                skipped_count += 1
+                print(f"  ⏭️ {folder_name} 已完成，增量跳过 ({total_imgs} 张)")
+                continue
 
         pbar = tqdm(
             total=0,
@@ -100,10 +121,9 @@ def main() -> None:
             leave=True,
         )
 
-        def on_img(ok: bool) -> None:
+        def on_img(_ok: bool) -> None:
             pbar.update(1)
 
-        # 先获取章节信息再更新 tqdm total 较为复杂，此处按完成数动态推进并在结束时汇报
         result = download_chapter(
             chapter_url=chapter_url,
             chapter_idx=idx,
@@ -117,13 +137,20 @@ def main() -> None:
         pbar.close()
 
         if result.is_success:
+            if incremental:
+                meta.setdefault("completed_chapters", {})[chapter_url] = {
+                    "index": idx,
+                    "dir": folder_name,
+                    "total_images": result.total_images,
+                }
+                save_manga_meta(manga_dir, meta)
             tqdm.write(f"  ✅ {folder_name} 下载完成 ({result.succeeded_images}/{result.total_images})")
         else:
             reason = result.error or f"失败 {result.failed_images}/{result.total_images} 张"
             failed_chapters.append((idx, reason))
             tqdm.write(f"  {RED}❌ {folder_name} 存在异常: {reason}{RESET}")
 
-    print(f"\n{GREEN}[+]{RESET} 「下载任务结束」")
+    print(f"\n{GREEN}[+]{RESET} 「下载任务结束」（跳过已缓存 {skipped_count} 章）")
     if failed_chapters:
         print(f"{RED}[!] 以下章节未完全成功:{RESET}")
         for ch_idx, reason in failed_chapters:
