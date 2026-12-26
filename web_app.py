@@ -707,23 +707,60 @@ class BackgroundTaskManager:
             detail=f"按书名搜索追更完成（共 {total_books} 本，成功匹配 {matched_books} 本）",
         )
 
+    def _ensure_retry_params(self, rec: TaskRecord) -> dict | None:
+        if rec.params:
+            return dict(rec.params)
+        if rec.kind == "single" and rec.label.startswith("单本: "):
+            url = rec.label[len("单本: "):].strip()
+            if url.startswith(("http://", "https://")):
+                params = dict(self._live_config)
+                params["target_url"] = url
+                rec.params = params
+                return dict(params)
+        return None
+
     def retry_task(self, task_id: str) -> bool:
         with self._lock:
             rec = self._tasks.get(task_id)
-            if not rec or not rec.params or rec.status in ("queued", "running"):
+            if not rec or rec.status in ("queued", "running"):
+                return False
+            params = self._ensure_retry_params(rec)
+            if not params:
                 return False
             rec.status = "queued"
             rec.detail = "已重新加入后台队列..."
-            rec.logs.append(f"🔁 [{datetime.now().strftime('%H:%M:%S')}] 手动恢复/重试任务...")
+            rec.logs.append(f"🔁 [{datetime.now().strftime('%H:%M:%S')}] 手动重启任务...")
             rec.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             ev = threading.Event()
             self._stop_events[task_id] = ev
-            params = dict(rec.params)
             kind = rec.kind
             self._save_history_locked()
 
         self._dispatch_task(task_id, kind, params, ev)
         return True
+
+    def retry_all_interrupted(self) -> int:
+        to_retry: list[tuple[str, str, dict, threading.Event]] = []
+        with self._lock:
+            for tid, rec in self._tasks.items():
+                if rec.status not in ("failed", "cancelled", "interrupted", "partial"):
+                    continue
+                params = self._ensure_retry_params(rec)
+                if not params:
+                    continue
+                rec.status = "queued"
+                rec.detail = "已重新加入后台队列..."
+                rec.logs.append(f"🔁 [{datetime.now().strftime('%H:%M:%S')}] 批量重启中断/失败任务...")
+                rec.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                ev = threading.Event()
+                self._stop_events[tid] = ev
+                to_retry.append((tid, rec.kind, params, ev))
+            if to_retry:
+                self._save_history_locked()
+
+        for tid, kind, params, ev in to_retry:
+            self._dispatch_task(tid, kind, params, ev)
+        return len(to_retry)
 
     def cancel_task(self, task_id: str) -> None:
         with self._lock:
@@ -874,10 +911,11 @@ with tab3:
 
 # --- 后台任务监控面板 ---
 st.divider()
-head_col1, head_col2, head_col3 = st.columns([4, 1, 1])
+head_col1, head_col2, head_col3, head_col4 = st.columns([3, 1, 1, 1])
 head_col1.subheader("📋 后台任务队列与持久化记录")
 head_col2.button("🔄 手动刷新", key="manual_refresh_btn")
-head_col3.button("🧹 清理已结束", key="clear_finished_btn", on_click=manager.clear_finished)
+head_col3.button("🔁 重启中断", key="retry_all_btn", on_click=manager.retry_all_interrupted)
+head_col4.button("🧹 清理已结束", key="clear_finished_btn", on_click=manager.clear_finished)
 
 
 @st.fragment(run_every=2 if auto_refresh else None)
@@ -902,6 +940,7 @@ def render_task_monitor() -> None:
             c1, c2 = st.columns([5, 1])
             c1.markdown(f"**{badge}** | `{t.task_id}` | {t.label}")
             c1.caption(f"{t.detail}（更新于 {t.updated_at}）")
+            can_retry = bool(t.params) or (t.kind == "single" and t.label.startswith("单本: http"))
             if t.status in ("queued", "running"):
                 c2.button(
                     "⏹️ 停止",
@@ -909,9 +948,9 @@ def render_task_monitor() -> None:
                     on_click=manager.cancel_task,
                     args=(t.task_id,),
                 )
-            elif t.params and t.status in ("failed", "cancelled", "interrupted", "partial"):
+            elif can_retry:
                 c2.button(
-                    "🔁 重试",
+                    "🔁 重启",
                     key=f"retry_{t.task_id}",
                     on_click=manager.retry_task,
                     args=(t.task_id,),
