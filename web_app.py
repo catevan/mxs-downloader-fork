@@ -81,6 +81,16 @@ st.markdown(
 
 DOWNLOAD_ROOT = "downloads"
 TASK_HISTORY_FILE = os.path.join(DOWNLOAD_ROOT, ".task_history.json")
+LIVE_CONFIG_FILE = os.path.join(DOWNLOAD_ROOT, ".live_config.json")
+
+DEFAULT_LIVE_CONFIG = {
+    "c_threads": 2,
+    "i_threads": 5,
+    "save_cover": True,
+    "incremental": True,
+    "archive_fmt": "不打包",
+    "base_site": "https://mxs12.cc",
+}
 
 
 @dataclass
@@ -100,13 +110,45 @@ class TaskRecord:
 class BackgroundTaskManager:
     """进程级后台任务调度器，支持断点持久化、重启自动恢复与浏览器刷新重连。"""
 
-    def __init__(self, history_path: str) -> None:
+    def __init__(self, history_path: str, config_path: str) -> None:
         self._history_path = history_path
+        self._config_path = config_path
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="manga-bg")
         self._stop_events: dict[str, threading.Event] = {}
+        self._live_config: dict = self._load_live_config()
         self._tasks: dict[str, TaskRecord] = self._load_history()
         self._auto_resume_tasks()
+
+    def _load_live_config(self) -> dict:
+        cfg = dict(DEFAULT_LIVE_CONFIG)
+        if os.path.exists(self._config_path):
+            try:
+                with open(self._config_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    cfg.update(loaded)
+            except Exception:
+                pass
+        return cfg
+
+    def get_live_config(self) -> dict:
+        with self._lock:
+            return dict(self._live_config)
+
+    def update_live_config(self, **kwargs) -> None:
+        with self._lock:
+            changed = False
+            for k, v in kwargs.items():
+                if k in DEFAULT_LIVE_CONFIG and self._live_config.get(k) != v:
+                    self._live_config[k] = v
+                    changed = True
+            if changed:
+                os.makedirs(os.path.dirname(self._config_path), exist_ok=True)
+                tmp_path = f"{self._config_path}.part"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(self._live_config, f, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, self._config_path)
 
     def _load_history(self) -> dict[str, TaskRecord]:
         if not os.path.exists(self._history_path):
@@ -286,16 +328,18 @@ class BackgroundTaskManager:
                     detail=f"章节进度: {done}/{total} ({tag} 第 {res.chapter_idx} 章)",
                 )
 
+            cfg = self.get_live_config()
             title, results, archive_path = download_manga(
                 target_url=target_url,
                 download_root=DOWNLOAD_ROOT,
-                chapter_threads=c_threads,
-                img_threads=i_threads,
-                save_cover=save_cover,
-                incremental=incremental,
-                archive_fmt=archive_fmt,
+                chapter_threads=cfg["c_threads"],
+                img_threads=cfg["i_threads"],
+                save_cover=cfg["save_cover"],
+                incremental=cfg["incremental"],
+                archive_fmt=cfg["archive_fmt"],
                 stop_event=stop_event,
                 on_chapter_done=on_ch_done,
+                config_getter=self.get_live_config,
             )
 
             if stop_event.is_set():
@@ -394,15 +438,17 @@ class BackgroundTaskManager:
             )
 
             try:
+                cfg = self.get_live_config()
                 title, results, archive_path = download_manga(
                     target_url=book_url,
                     download_root=DOWNLOAD_ROOT,
-                    chapter_threads=c_threads,
-                    img_threads=i_threads,
-                    save_cover=save_cover,
-                    incremental=incremental,
-                    archive_fmt=archive_fmt,
+                    chapter_threads=cfg["c_threads"],
+                    img_threads=cfg["i_threads"],
+                    save_cover=cfg["save_cover"],
+                    incremental=cfg["incremental"],
+                    archive_fmt=cfg["archive_fmt"],
                     stop_event=stop_event,
+                    config_getter=self.get_live_config,
                 )
                 failed = [r for r in results if not r.is_success]
                 skipped = sum(1 for r in results if r.skipped)
@@ -496,15 +542,17 @@ class BackgroundTaskManager:
             )
 
             try:
+                cfg = self.get_live_config()
                 title, results, archive_path = download_manga(
                     target_url=book_url,
                     download_root=DOWNLOAD_ROOT,
-                    chapter_threads=c_threads,
-                    img_threads=i_threads,
-                    save_cover=save_cover,
+                    chapter_threads=cfg["c_threads"],
+                    img_threads=cfg["i_threads"],
+                    save_cover=cfg["save_cover"],
                     incremental=True,
-                    archive_fmt=archive_fmt,
+                    archive_fmt=cfg["archive_fmt"],
                     stop_event=stop_event,
+                    config_getter=self.get_live_config,
                 )
                 downloaded_now = sum(1 for r in results if not r.skipped and r.is_success)
                 failed = [r for r in results if not r.is_success]
@@ -620,15 +668,17 @@ class BackgroundTaskManager:
                     continue
 
                 matched_books += 1
+                cfg = self.get_live_config()
                 title, results, archive_path = download_manga(
                     target_url=matched_url,
                     download_root=DOWNLOAD_ROOT,
-                    chapter_threads=c_threads,
-                    img_threads=i_threads,
-                    save_cover=save_cover,
+                    chapter_threads=cfg["c_threads"],
+                    img_threads=cfg["i_threads"],
+                    save_cover=cfg["save_cover"],
                     incremental=True,
-                    archive_fmt=archive_fmt,
+                    archive_fmt=cfg["archive_fmt"],
                     stop_event=stop_event,
+                    config_getter=self.get_live_config,
                 )
                 downloaded_now = sum(1 for r in results if not r.skipped and r.is_success)
                 extra = f" | 已打包: {os.path.basename(archive_path)}" if archive_path else ""
@@ -705,22 +755,35 @@ class BackgroundTaskManager:
 
 @st.cache_resource
 def get_task_manager() -> BackgroundTaskManager:
-    return BackgroundTaskManager(TASK_HISTORY_FILE)
+    return BackgroundTaskManager(TASK_HISTORY_FILE, LIVE_CONFIG_FILE)
 
 
 manager = get_task_manager()
+live_cfg = manager.get_live_config()
 
 # --- UI 界面 ---
 st.title("📚 NAS 漫画全自动采集系统")
 
 st.sidebar.header("并发与输出设置")
-c_threads = st.sidebar.slider("同时下载章节数", 1, 5, 2)
-i_threads = st.sidebar.slider("每章并发图片数", 1, 10, 5)
-save_cover = st.sidebar.checkbox("同时下载封面", value=True)
-incremental = st.sidebar.checkbox("启用增量更新（跳过已完成章节）", value=True)
-archive_fmt = st.sidebar.selectbox("完成后打包格式", ["不打包", "CBZ", "ZIP"], index=0)
-base_site = st.sidebar.text_input("批量模式站点前缀", value="https://mxs12.cc").rstrip("/")
+st.sidebar.caption("💡 调整后实时生效，运行中及排队任务会自动应用新设置")
+c_threads = st.sidebar.slider("同时下载章节数", 1, 5, int(live_cfg["c_threads"]))
+i_threads = st.sidebar.slider("每章并发图片数", 1, 10, int(live_cfg["i_threads"]))
+save_cover = st.sidebar.checkbox("同时下载封面", value=bool(live_cfg["save_cover"]))
+incremental = st.sidebar.checkbox("启用增量更新（跳过已完成章节）", value=bool(live_cfg["incremental"]))
+fmt_options = ["不打包", "CBZ", "ZIP"]
+fmt_idx = fmt_options.index(live_cfg["archive_fmt"]) if live_cfg["archive_fmt"] in fmt_options else 0
+archive_fmt = st.sidebar.selectbox("完成后打包格式", fmt_options, index=fmt_idx)
+base_site = st.sidebar.text_input("批量模式站点前缀", value=str(live_cfg["base_site"])).rstrip("/")
 auto_refresh = st.sidebar.checkbox("运行中自动刷新进度（每 2 秒）", value=True)
+
+manager.update_live_config(
+    c_threads=c_threads,
+    i_threads=i_threads,
+    save_cover=save_cover,
+    incremental=incremental,
+    archive_fmt=archive_fmt,
+    base_site=base_site,
+)
 
 tab1, tab2, tab3 = st.tabs(["🎯 单本下载", "📦 批量全自动采集", "🔄 追更检查"])
 

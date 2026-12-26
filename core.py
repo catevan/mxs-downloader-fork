@@ -39,6 +39,31 @@ _CONTENT_TYPE_EXT = {
 _thread_local = threading.local()
 
 
+class DynamicConcurrencyGate:
+    """Thread-safe dynamic concurrency limiter that reacts to live limit changes."""
+
+    def __init__(self, limit_getter: Callable[[], int]) -> None:
+        self._limit_getter = limit_getter
+        self._cond = threading.Condition()
+        self._active = 0
+
+    def acquire(self, stop_event: threading.Event | None = None) -> bool:
+        with self._cond:
+            while self._active >= max(1, int(self._limit_getter())):
+                if stop_event and stop_event.is_set():
+                    return False
+                self._cond.wait(timeout=0.3)
+            if stop_event and stop_event.is_set():
+                return False
+            self._active += 1
+            return True
+
+    def release(self) -> None:
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            self._cond.notify_all()
+
+
 @dataclass
 class MangaInfo:
     """Parsed metadata and chapter list for a manga."""
@@ -422,11 +447,13 @@ def download_chapter(
     timeout: int | tuple[int, int] = (6, 15),
     on_image_done: Callable[[bool], None] | None = None,
     img_executor: ThreadPoolExecutor | None = None,
+    img_gate: DynamicConcurrencyGate | None = None,
+    stop_event: threading.Event | None = None,
 ) -> ChapterResult:
     """Fetch chapter HTML and concurrently download all images."""
     os.makedirs(save_dir, exist_ok=True)
     req_headers = headers or build_headers(referer=chapter_url)
-    session = get_thread_session(pool_size=max(img_threads, 10), headers=req_headers)
+    session = get_thread_session(pool_size=max(img_threads, 20), headers=req_headers)
 
     img_urls: list[str] = []
     last_error: str | None = None
@@ -459,17 +486,23 @@ def download_chapter(
     failed = 0
     pad_width = max(3, len(str(len(img_urls))))
 
+    def _download_one(url: str, path_no_ext: str) -> bool:
+        if img_gate is not None:
+            if not img_gate.acquire(stop_event):
+                return False
+            try:
+                return download_image(url, path_no_ext, req_headers, retries, timeout, 50)
+            finally:
+                img_gate.release()
+        return download_image(url, path_no_ext, req_headers, retries, timeout, max(img_threads, 10))
+
     def _run_with_pool(executor: ThreadPoolExecutor) -> None:
         nonlocal succeeded, failed
         futures = [
             executor.submit(
-                download_image,
+                _download_one,
                 url,
                 os.path.join(save_dir, f"{idx:0{pad_width}d}"),
-                req_headers,
-                retries,
-                timeout,
-                max(img_threads, 10),
             )
             for idx, url in enumerate(img_urls, start=1)
         ]
@@ -512,16 +545,21 @@ def download_manga(
     archive_fmt: str = "none",
     stop_event: threading.Event | None = None,
     on_chapter_done: Callable[[int, int, ChapterResult], None] | None = None,
+    config_getter: Callable[[], dict] | None = None,
 ) -> tuple[str, list[ChapterResult], str | None]:
-    """Download an entire manga with optional incremental chapter skipping and packaging."""
+    """Download an entire manga with optional incremental chapter skipping and dynamic config."""
     info = fetch_manga_info(target_url)
     manga_dir = os.path.join(download_root, info.title)
     os.makedirs(manga_dir, exist_ok=True)
 
-    if save_cover:
+    cur_cfg = config_getter() if config_getter else {}
+    effective_cover = cur_cfg.get("save_cover", save_cover)
+    effective_incremental = cur_cfg.get("incremental", incremental)
+
+    if effective_cover:
         download_cover(info.cover_url, manga_dir, referer=info.url)
 
-    meta = load_manga_meta(manga_dir) if incremental else {"completed_chapters": {}}
+    meta = load_manga_meta(manga_dir) if effective_incremental else {"completed_chapters": {}}
     meta["title"] = info.title
     meta["url"] = info.url
 
@@ -534,7 +572,7 @@ def download_manga(
     for idx, c_url in enumerate(info.chapter_urls, start=1):
         folder_name = f"{idx:0{pad_width}d}"
         save_dir = os.path.join(manga_dir, folder_name)
-        if incremental:
+        if effective_incremental:
             cached, total_imgs = _is_chapter_cached(c_url, save_dir, meta)
             if cached:
                 res = ChapterResult(
@@ -553,22 +591,64 @@ def download_manga(
         pending.append((idx, c_url, save_dir))
 
     if pending and not (stop_event and stop_event.is_set()):
-        total_img_workers = max(1, chapter_threads * img_threads)
-        with ThreadPoolExecutor(max_workers=total_img_workers) as shared_img_executor:
-            with ThreadPoolExecutor(max_workers=chapter_threads) as executor:
-                futures = {
-                    executor.submit(
-                        download_chapter,
+        chapter_gate = (
+            DynamicConcurrencyGate(lambda: int(config_getter().get("c_threads", chapter_threads)))
+            if config_getter
+            else None
+        )
+        img_gate = (
+            DynamicConcurrencyGate(
+                lambda: max(
+                    1,
+                    int(config_getter().get("c_threads", chapter_threads))
+                    * int(config_getter().get("i_threads", img_threads)),
+                )
+            )
+            if config_getter
+            else None
+        )
+        max_ch_workers = 5 if config_getter else chapter_threads
+        max_img_workers = 50 if config_getter else max(1, chapter_threads * img_threads)
+
+        def _run_chapter_gated(c_url: str, idx: int, save_dir: str, shared_img_ex: ThreadPoolExecutor) -> ChapterResult:
+            if chapter_gate is not None:
+                if not chapter_gate.acquire(stop_event):
+                    return ChapterResult(idx, c_url, save_dir, 0, 0, 0, error="任务已取消")
+                try:
+                    cur_i_threads = int(config_getter().get("i_threads", img_threads)) if config_getter else img_threads
+                    return download_chapter(
                         c_url,
                         idx,
                         save_dir,
                         headers,
-                        img_threads,
+                        cur_i_threads,
                         3,
                         (6, 15),
                         None,
-                        shared_img_executor,
-                    ): (idx, c_url, save_dir)
+                        shared_img_ex,
+                        img_gate,
+                        stop_event,
+                    )
+                finally:
+                    chapter_gate.release()
+            return download_chapter(
+                c_url,
+                idx,
+                save_dir,
+                headers,
+                img_threads,
+                3,
+                (6, 15),
+                None,
+                shared_img_ex,
+                None,
+                stop_event,
+            )
+
+        with ThreadPoolExecutor(max_workers=max_img_workers) as shared_img_executor:
+            with ThreadPoolExecutor(max_workers=max_ch_workers) as executor:
+                futures = {
+                    executor.submit(_run_chapter_gated, c_url, idx, save_dir, shared_img_executor): (idx, c_url, save_dir)
                     for idx, c_url, save_dir in pending
                 }
                 for future in as_completed(futures):
@@ -578,7 +658,7 @@ def download_manga(
                         break
                     res = future.result()
                     results.append(res)
-                    if incremental and res.is_success:
+                    if effective_incremental and res.is_success:
                         meta.setdefault("completed_chapters", {})[res.chapter_url] = {
                             "index": res.chapter_idx,
                             "dir": os.path.basename(res.save_dir),
@@ -590,10 +670,11 @@ def download_manga(
 
     results.sort(key=lambda r: r.chapter_idx)
 
+    final_archive_fmt = config_getter().get("archive_fmt", archive_fmt) if config_getter else archive_fmt
     archive_path = None
-    if archive_fmt and archive_fmt.lower() not in ("none", "不打包"):
+    if final_archive_fmt and final_archive_fmt.lower() not in ("none", "不打包"):
         if not (stop_event and stop_event.is_set()):
-            archive_path = package_manga(manga_dir, output_dir=download_root, fmt=archive_fmt.lower())
+            archive_path = package_manga(manga_dir, output_dir=download_root, fmt=final_archive_fmt.lower())
 
     return info.title, results, archive_path
 
