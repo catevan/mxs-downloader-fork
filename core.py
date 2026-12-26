@@ -345,7 +345,7 @@ def download_image(
     save_path_no_ext: str,
     headers: dict[str, str] | None = None,
     retries: int = 3,
-    timeout: int = 15,
+    timeout: int | tuple[int, int] = (6, 15),
     pool_size: int = 20,
 ) -> bool:
     """Download a single image atomically via a .part temp file with magic-byte & size checks."""
@@ -372,7 +372,7 @@ def download_image(
                 header_checked = False
 
                 with open(tmp_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
+                    for chunk in r.iter_content(chunk_size=65536):
                         if not chunk:
                             continue
                         if not header_checked:
@@ -399,7 +399,7 @@ def download_image(
                 except OSError:
                     pass
             if attempt < retries - 1:
-                time.sleep(min(2 ** attempt, 8))
+                time.sleep(min(0.5 * (2 ** attempt), 4))
     return False
 
 
@@ -419,8 +419,9 @@ def download_chapter(
     headers: dict[str, str] | None = None,
     img_threads: int = 5,
     retries: int = 3,
-    timeout: int = 15,
+    timeout: int | tuple[int, int] = (6, 15),
     on_image_done: Callable[[bool], None] | None = None,
+    img_executor: ThreadPoolExecutor | None = None,
 ) -> ChapterResult:
     """Fetch chapter HTML and concurrently download all images."""
     os.makedirs(save_dir, exist_ok=True)
@@ -446,7 +447,7 @@ def download_chapter(
         except Exception as exc:
             last_error = str(exc)
             if attempt < retries - 1:
-                time.sleep(min(2 ** attempt, 8))
+                time.sleep(min(0.5 * (2 ** attempt), 4))
 
     if last_error is not None:
         return ChapterResult(chapter_idx, chapter_url, save_dir, 0, 0, 0, error=last_error)
@@ -458,7 +459,8 @@ def download_chapter(
     failed = 0
     pad_width = max(3, len(str(len(img_urls))))
 
-    with ThreadPoolExecutor(max_workers=img_threads) as executor:
+    def _run_with_pool(executor: ThreadPoolExecutor) -> None:
+        nonlocal succeeded, failed
         futures = [
             executor.submit(
                 download_image,
@@ -483,6 +485,12 @@ def download_chapter(
                 failed += 1
             if on_image_done:
                 on_image_done(ok)
+
+    if img_executor is not None:
+        _run_with_pool(img_executor)
+    else:
+        with ThreadPoolExecutor(max_workers=img_threads) as local_executor:
+            _run_with_pool(local_executor)
 
     return ChapterResult(
         chapter_idx=chapter_idx,
@@ -545,34 +553,40 @@ def download_manga(
         pending.append((idx, c_url, save_dir))
 
     if pending and not (stop_event and stop_event.is_set()):
-        with ThreadPoolExecutor(max_workers=chapter_threads) as executor:
-            futures = {
-                executor.submit(
-                    download_chapter,
-                    c_url,
-                    idx,
-                    save_dir,
-                    headers,
-                    img_threads,
-                ): (idx, c_url, save_dir)
-                for idx, c_url, save_dir in pending
-            }
-            for future in as_completed(futures):
-                if stop_event and stop_event.is_set():
-                    for f in futures:
-                        f.cancel()
-                    break
-                res = future.result()
-                results.append(res)
-                if incremental and res.is_success:
-                    meta.setdefault("completed_chapters", {})[res.chapter_url] = {
-                        "index": res.chapter_idx,
-                        "dir": os.path.basename(res.save_dir),
-                        "total_images": res.total_images,
-                    }
-                    save_manga_meta(manga_dir, meta)
-                if on_chapter_done:
-                    on_chapter_done(len(results), total_chapters, res)
+        total_img_workers = max(1, chapter_threads * img_threads)
+        with ThreadPoolExecutor(max_workers=total_img_workers) as shared_img_executor:
+            with ThreadPoolExecutor(max_workers=chapter_threads) as executor:
+                futures = {
+                    executor.submit(
+                        download_chapter,
+                        c_url,
+                        idx,
+                        save_dir,
+                        headers,
+                        img_threads,
+                        3,
+                        (6, 15),
+                        None,
+                        shared_img_executor,
+                    ): (idx, c_url, save_dir)
+                    for idx, c_url, save_dir in pending
+                }
+                for future in as_completed(futures):
+                    if stop_event and stop_event.is_set():
+                        for f in futures:
+                            f.cancel()
+                        break
+                    res = future.result()
+                    results.append(res)
+                    if incremental and res.is_success:
+                        meta.setdefault("completed_chapters", {})[res.chapter_url] = {
+                            "index": res.chapter_idx,
+                            "dir": os.path.basename(res.save_dir),
+                            "total_images": res.total_images,
+                        }
+                        save_manga_meta(manga_dir, meta)
+                    if on_chapter_done:
+                        on_chapter_done(len(results), total_chapters, res)
 
     results.sort(key=lambda r: r.chapter_idx)
 
@@ -598,7 +612,7 @@ def package_manga(folder_path: str, output_dir: str | None = None, fmt: str = "z
     archive_path = os.path.join(parent_dir, archive_name)
     tmp_archive = f"{archive_path}.part"
 
-    with zipfile.ZipFile(tmp_archive, "w", zipfile.ZIP_DEFLATED) as zipf:
+    with zipfile.ZipFile(tmp_archive, "w", zipfile.ZIP_STORED) as zipf:
         for root, _, files in os.walk(folder_path):
             for file in sorted(files):
                 if file.endswith(".part") or file == META_FILENAME:
