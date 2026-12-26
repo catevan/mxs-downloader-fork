@@ -28,7 +28,7 @@ jobs:
           python-version: "3.11"
 
       - name: Syntax check
-        run: python -m compileall -q core.py mxs_downloader.py web_app.py
+        run: python -m compileall -q core.py task_manager.py mxs_downloader.py web_app.py
 
   docker-build:
     needs: syntax-check

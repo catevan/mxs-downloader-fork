@@ -2,7 +2,7 @@
 
 ![Head diagram](https://github.com/user-attachments/assets/d0356bb2-fccf-4fe3-9085-71181b82331e)
 
-基于 Python3 开发的漫画下载工具，支持 **CLI 命令行** 与 **Streamlit Web 后台** 两种运行方式，支持多线程并发、原子断点续传、章节级增量更新，以及自动打包为 `.zip` / `.cbz` 导入漫画阅读器（Komga / Kavita 等）。
+基于 Python3 开发的漫画下载工具，支持 **CLI 命令行** 与 **FastAPI 极简单页 Web 后台** 两种运行方式，支持多线程并发、原子断点续传、章节级增量更新，以及自动打包为 `.zip` / `.cbz` 导入漫画阅读器（Komga / Kavita 等）。
 
 ---
 
@@ -66,7 +66,7 @@ python3 mxs_downloader.py
 python3 mxs_downloader.py https://mxs12.cc/book/900 -o ./downloads -t 6 -f cbz
 
 # 或本地启动 Web 界面
-streamlit run web_app.py
+uvicorn web_app:app --host 0.0.0.0 --port 8501
 ```
 
 ### CLI 参数说明

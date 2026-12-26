@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>NAS 漫画下载器</title>
+  <style>
+    :root {
+      --bg: #f6f7fb;
+      --card: #ffffff;
+      --text: #1e2430;
+      --muted: #667085;
+      --border: #e4e7ec;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --danger: #dc2626;
+      --warn: #d97706;
+      --ok: #16a34a;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f141b;
+        --card: #18202c;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #273244;
+        --primary: #3b82f6;
+        --primary-hover: #2563eb;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 16px 14px 48px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    h1 {
+      font-size: 1.3rem;
+      margin: 0;
+    }
+    .pill {
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--card);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    textarea, input[type="text"], select {
+      width: 100%;
+      font-size: 16px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg);
+      color: var(--text);
+      outline: none;
+    }
+    textarea:focus, input:focus, select:focus {
+      border-color: var(--primary);
+    }
+    textarea {
+      resize: vertical;
+      min-height: 68px;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    button {
+      font-size: 15px;
+      font-weight: 500;
+      min-height: 42px;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      -webkit-tap-highlight-color: transparent;
+    }
+    button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+      flex: 1 1 140px;
+    }
+    button.primary:hover { background: var(--primary-hover); }
+    button.secondary { flex: 1 1 120px; }
+    button.sm {
+      min-height: 34px;
+      padding: 4px 10px;
+      font-size: 13px;
+      border-radius: 8px;
+    }
+    button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
+    .settings-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .field label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .field input[type="range"] { width: 100%; }
+    .checks {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      align-items: center;
+      grid-column: 1 / -1;
+      font-size: 14px;
+    }
+    .checks label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .checks input[type="checkbox"] { width: 18px; height: 18px; }
+    .queue-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .queue-head h2 { font-size: 1.05rem; margin: 0; }
+    .queue-actions { display: flex; gap: 8px; }
+    .task {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 10px;
+      background: var(--bg);
+    }
+    .task-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+    .task-title { font-size: 14px; font-weight: 600; word-break: break-all; }
+    .task-detail { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .bar {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .bar > div {
+      height: 100%;
+      background: var(--primary);
+      transition: width 0.25s ease;
+    }
+    details { margin-top: 8px; font-size: 12px; color: var(--muted); }
+    pre {
+      margin: 6px 0 0;
+      padding: 8px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 180px;
+      overflow-y: auto;
+      font-size: 12px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #111827;
+      color: #fff;
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s;
+      z-index: 99;
+    }
+    .toast.show { opacity: 0.95; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>📚 NAS 漫画下载器</h1>
+      <span class="pill" id="localStats">加载中...</span>
+    </header>
+
+    <div class="card">
+      <textarea id="urlInput" placeholder="输入漫画链接、纯数字 ID（如 1182）、或范围（如 900-905），支持多行批量"></textarea>
+      <div class="btn-row">
+        <button class="primary" onclick="submitDownload()">开始下载</button>
+        <button class="secondary" onclick="submitUpdateAll()">🔄 一键追更</button>
+        <button onclick="toggleSettings()">⚙️ 设置</button>
+      </div>
+
+      <div id="settingsPanel" class="settings-grid hidden">
+        <div class="field">
+          <label><span>同时下载章节数</span><strong id="cVal">2</strong></label>
+          <input id="cThreads" type="range" min="1" max="5" value="2" oninput="cVal.textContent=this.value" onchange="saveConfig()" />
+        </div>
+        <div class="field">
+          <label><span>每章并发图片数</span><strong id="iVal">5</strong></label>
+          <input id="iThreads" type="range" min="1" max="10" value="5" oninput="iVal.textContent=this.value" onchange="saveConfig()" />
+        </div>
+        <div class="field">
+          <label><span>完成后打包</span></label>
+          <select id="archiveFmt" onchange="saveConfig()">
+            <option value="不打包">不打包</option>
+            <option value="CBZ">CBZ</option>
+            <option value="ZIP">ZIP</option>
+          </select>
+        </div>
+        <div class="field">
+          <label><span>站点前缀</span></label>
+          <input id="baseSite" type="text" value="https://mxs12.cc" onchange="saveConfig()" />
+        </div>
+        <div class="checks">
+          <label><input id="saveCover" type="checkbox" checked onchange="saveConfig()" /> 下载封面</label>
+          <label><input id="incremental" type="checkbox" checked onchange="saveConfig()" /> 增量跳过已完成章节</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="queue-head">
+        <h2>📋 任务队列</h2>
+        <div class="queue-actions">
+          <button class="sm" onclick="retryInterrupted()">🔁 重启中断</button>
+          <button class="sm" onclick="clearFinished()">🧹 清理已结束</button>
+        </div>
+      </div>
+      <div id="taskList"><div class="task-detail">加载中...</div></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const BADGE = {
+      queued: "🕒 排队中",
+      running: "🚀 运行中",
+      completed: "✅ 完成",
+      partial: "⚠️ 部分完成",
+      failed: "❌ 失败",
+      cancelled: "⏹️ 已停止",
+      interrupted: "🔌 中断",
+    };
+
+    let configLoaded = false;
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    function toggleSettings() {
+      document.getElementById("settingsPanel").classList.toggle("hidden");
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    async function api(url, method = "GET", body = null) {
+      const opts = { method, headers: {} };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(url, opts);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    }
+
+    async function saveConfig() {
+      const payload = {
+        c_threads: Number(document.getElementById("cThreads").value),
+        i_threads: Number(document.getElementById("iThreads").value),
+        archive_fmt: document.getElementById("archiveFmt").value,
+        base_site: document.getElementById("baseSite").value,
+        save_cover: document.getElementById("saveCover").checked,
+        incremental: document.getElementById("incremental").checked,
+      };
+      await api("/api/config", "POST", payload);
+      showToast("设置已实时同步");
+    }
+
+    async function submitDownload() {
+      const box = document.getElementById("urlInput");
+      const raw = box.value.trim();
+      if (!raw) return showToast("请输入链接或 ID");
+      const res = await api("/api/download", "POST", { input: raw });
+      box.value = "";
+      showToast(`已加入 ${res.task_ids.length} 个任务`);
+      refreshState();
+    }
+
+    async function submitUpdateAll() {
+      const res = await api("/api/update-all", "POST", { include_untracked: true });
+      if (res.task_ids.length === 0) {
+        showToast("本地暂无可追更的漫画目录");
+      } else {
+        showToast(`已提交追更任务 (${res.task_ids.length})`);
+      }
+      refreshState();
+    }
+
+    async function stopTask(id) {
+      await api(`/api/tasks/${id}/stop`, "POST");
+      showToast("已请求停止");
+      refreshState();
+    }
+
+    async function retryTask(id) {
+      await api(`/api/tasks/${id}/retry`, "POST");
+      showToast("已重新加入队列");
+      refreshState();
+    }
+
+    async function retryInterrupted() {
+      const res = await api("/api/tasks/retry-interrupted", "POST");
+      showToast(res.count > 0 ? `已重启 ${res.count} 个任务` : "没有可重启的中断任务");
+      refreshState();
+    }
+
+    async function clearFinished() {
+      const res = await api("/api/tasks/clear", "POST");
+      showToast(`已清理 ${res.removed} 条记录`);
+      refreshState();
+    }
+
+    async function refreshState() {
+      try {
+        const data = await api("/api/state");
+        const st = data.local_stats;
+        document.getElementById("localStats").textContent = `已追踪 ${st.tracked} 本 · 未绑定 ${st.untracked} 本`;
+
+        if (!configLoaded && data.config) {
+          configLoaded = true;
+          const c = data.config;
+          document.getElementById("cThreads").value = c.c_threads;
+          document.getElementById("cVal").textContent = c.c_threads;
+          document.getElementById("iThreads").value = c.i_threads;
+          document.getElementById("iVal").textContent = c.i_threads;
+          document.getElementById("archiveFmt").value = c.archive_fmt;
+          document.getElementById("baseSite").value = c.base_site;
+          document.getElementById("saveCover").checked = !!c.save_cover;
+          document.getElementById("incremental").checked = !!c.incremental;
+        }
+
+        const listEl = document.getElementById("taskList");
+        if (!data.tasks.length) {
+          listEl.innerHTML = '<div class="task-detail">暂无后台任务记录。</div>';
+          return;
+        }
+
+        listEl.innerHTML = data.tasks.map(t => {
+          const badge = BADGE[t.status] || t.status;
+          const pct = Math.round((t.progress || 0) * 100);
+          let actionBtn = "";
+          if (t.status === "queued" || t.status === "running") {
+            actionBtn = `<button class="sm danger" onclick="stopTask('${esc(t.task_id)}')">⏹️ 停止</button>`;
+          } else if (t.can_retry) {
+            actionBtn = `<button class="sm" onclick="retryTask('${esc(t.task_id)}')">🔁 重启</button>`;
+          }
+          const logsHtml = (t.logs && t.logs.length)
+            ? `<details ${t.status === "running" ? "open" : ""}><summary>日志 (${t.logs.length})</summary><pre>${esc(t.logs.slice(-25).join("\n"))}</pre></details>`
+            : "";
+          return `
+            <div class="task">
+              <div class="task-top">
+                <div>
+                  <div class="task-title">${badge} · ${esc(t.label)}</div>
+                  <div class="task-detail">${esc(t.detail)} · ${esc(t.updated_at)}</div>
+                </div>
+                ${actionBtn}
+              </div>
+              <div class="bar"><div style="width:${pct}%"></div></div>
+              ${logsHtml}
+            </div>
+          `;
+        }).join("");
+      } catch (e) {
+        // 静默等待下一次轮询
+      }
+    }
+
+    refreshState();
+    setInterval(() => {
+      if (!document.hidden) refreshState();
+    }, 2000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refreshState();
+    });
+  </script>
+</body>
+</html>
