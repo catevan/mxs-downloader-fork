@@ -182,7 +182,7 @@ def scan_local_manga(download_root: str = "downloads") -> list[dict]:
         return []
     found: list[dict] = []
     for entry in sorted(os.listdir(download_root)):
-        if entry.startswith("."):
+        if entry.startswith((".", "#", "@")) or entry == "lost+found":
             continue
         manga_dir = os.path.join(download_root, entry)
         if not os.path.isdir(manga_dir):
@@ -207,7 +207,7 @@ def scan_untracked_manga(download_root: str = "downloads") -> list[dict]:
         return []
     untracked: list[dict] = []
     for entry in sorted(os.listdir(download_root)):
-        if entry.startswith("."):
+        if entry.startswith((".", "#", "@")) or entry == "lost+found":
             continue
         manga_dir = os.path.join(download_root, entry)
         if not os.path.isdir(manga_dir):
