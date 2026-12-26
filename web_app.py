@@ -11,7 +11,13 @@ from urllib.parse import urljoin
 
 import streamlit as st
 
-from core import ChapterResult, download_manga, scan_local_manga
+from core import (
+    ChapterResult,
+    download_manga,
+    resolve_manga_url_by_title,
+    scan_local_manga,
+    scan_untracked_manga,
+)
 
 # --- 基础配置 ---
 st.set_page_config(page_title="NAS 漫画批量下载助手", page_icon="📚", layout="wide")
@@ -375,6 +381,110 @@ class BackgroundTaskManager:
             detail=f"追更检查完成（共检查 {total_books} 本，发现更新 {updated_books} 本）",
         )
 
+    def submit_untracked_update(
+        self,
+        untracked_items: list[dict],
+        base_site: str,
+        c_threads: int,
+        i_threads: int,
+        save_cover: bool,
+        archive_fmt: str,
+    ) -> str:
+        task_id = uuid.uuid4().hex[:8]
+        stop_event = threading.Event()
+        rec = TaskRecord(
+            task_id=task_id,
+            kind="update",
+            label=f"按书名搜索追更: 共 {len(untracked_items)} 本",
+        )
+
+        with self._lock:
+            self._tasks[task_id] = rec
+            self._stop_events[task_id] = stop_event
+            self._save_history_locked()
+
+        self._executor.submit(
+            self._run_untracked_update,
+            task_id,
+            untracked_items,
+            base_site,
+            c_threads,
+            i_threads,
+            save_cover,
+            archive_fmt,
+            stop_event,
+        )
+        return task_id
+
+    def _run_untracked_update(
+        self,
+        task_id: str,
+        untracked_items: list[dict],
+        base_site: str,
+        c_threads: int,
+        i_threads: int,
+        save_cover: bool,
+        archive_fmt: str,
+        stop_event: threading.Event,
+    ) -> None:
+        self._update_task(task_id, status="running", progress=0.0, detail="开始按本地文件夹名搜索匹配...")
+        total_books = len(untracked_items)
+        matched_books = 0
+
+        for idx, item in enumerate(untracked_items):
+            if stop_event.is_set():
+                self._update_task(task_id, status="cancelled", detail="搜索追更任务已手动停止", log="⏹️ 任务中止")
+                return
+
+            folder_title = item["title"]
+            self._update_task(
+                task_id,
+                progress=idx / total_books if total_books else 1.0,
+                detail=f"搜索进度 {idx}/{total_books} | 正在搜索《{folder_title}》",
+            )
+
+            try:
+                matched_url = resolve_manga_url_by_title(folder_title, base_site=base_site)
+                if not matched_url:
+                    self._update_task(
+                        task_id,
+                        progress=(idx + 1) / total_books,
+                        log=f"⚠️ 《{folder_title}》未找到唯一匹配结果，请用单本下载手动绑定一次",
+                    )
+                    continue
+
+                matched_books += 1
+                title, results, archive_path = download_manga(
+                    target_url=matched_url,
+                    download_root=DOWNLOAD_ROOT,
+                    chapter_threads=c_threads,
+                    img_threads=i_threads,
+                    save_cover=save_cover,
+                    incremental=True,
+                    archive_fmt=archive_fmt,
+                    stop_event=stop_event,
+                )
+                downloaded_now = sum(1 for r in results if not r.skipped and r.is_success)
+                extra = f" | 已打包: {os.path.basename(archive_path)}" if archive_path else ""
+                msg = f"✅ 《{title}》匹配成功 ({matched_url})，同步 {downloaded_now} 章{extra}"
+                self._update_task(task_id, progress=(idx + 1) / total_books, log=msg)
+            except Exception as exc:
+                self._update_task(
+                    task_id,
+                    progress=(idx + 1) / total_books,
+                    log=f"❌ 《{folder_title}》搜索/更新失败: {exc}",
+                )
+
+            if idx < total_books - 1 and not stop_event.is_set():
+                time.sleep(2)
+
+        self._update_task(
+            task_id,
+            status="completed",
+            progress=1.0,
+            detail=f"按书名搜索追更完成（共 {total_books} 本，成功匹配 {matched_books} 本）",
+        )
+
     def cancel_task(self, task_id: str) -> None:
         with self._lock:
             ev = self._stop_events.get(task_id)
@@ -464,10 +574,13 @@ with tab2:
 # --- 模式3：追更检查 ---
 with tab3:
     local_manga = scan_local_manga(DOWNLOAD_ROOT)
+    untracked_manga = scan_untracked_manga(DOWNLOAD_ROOT)
+
+    st.subheader("1️⃣ 已追踪漫画（含元数据）")
     if not local_manga:
-        st.info("暂未扫描到带 `.mxs_meta.json` 的已下载漫画。使用当前版本下载一次漫画后，会自动记录原链接以便后续一键追更。")
+        st.info("暂未扫描到带 `.mxs_meta.json` 的已下载漫画。")
     else:
-        st.write(f"共扫描到 **{len(local_manga)}** 本可追踪更新的本地漫画：")
+        st.write(f"共扫描到 **{len(local_manga)}** 本已绑定原链接的本地漫画：")
         selected_titles = st.multiselect(
             "选择要检查更新的漫画（默认全选）",
             options=[m["title"] for m in local_manga],
@@ -484,6 +597,25 @@ with tab3:
         with st.expander("查看本地已追踪漫画列表", expanded=False):
             for m in local_manga:
                 st.write(f"- **《{m['title']}》** — 已缓存 {m['completed_count']} 章 (`{m['url']}`)")
+
+    st.divider()
+    st.subheader("2️⃣ 旧版无元数据文件夹（按文件夹名搜索匹配）")
+    if not untracked_manga:
+        st.success("当前没有未绑定链接的本地漫画文件夹。")
+    else:
+        st.write(f"发现 **{len(untracked_manga)}** 个未绑定原链接的本地文件夹，将通过 `{base_site}/search?keyword=...` 自动匹配：")
+        selected_untracked_titles = st.multiselect(
+            "选择要搜索匹配的文件夹",
+            options=[m["title"] for m in untracked_manga],
+            default=[m["title"] for m in untracked_manga],
+        )
+        selected_untracked = [m for m in untracked_manga if m["title"] in selected_untracked_titles]
+
+        if st.button("🔍 按文件夹名搜索并自动追更", disabled=not selected_untracked):
+            tid = manager.submit_untracked_update(
+                selected_untracked, base_site, c_threads, i_threads, save_cover, archive_fmt
+            )
+            st.success(f"已提交搜索追更任务 `{tid}`（共 {len(selected_untracked)} 本），匹配成功后会自动生成 `.mxs_meta.json`。")
 
 # --- 后台任务监控面板 ---
 st.divider()
