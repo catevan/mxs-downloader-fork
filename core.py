@@ -182,6 +182,8 @@ def scan_local_manga(download_root: str = "downloads") -> list[dict]:
         return []
     found: list[dict] = []
     for entry in sorted(os.listdir(download_root)):
+        if entry.startswith("."):
+            continue
         manga_dir = os.path.join(download_root, entry)
         if not os.path.isdir(manga_dir):
             continue
@@ -197,6 +199,90 @@ def scan_local_manga(download_root: str = "downloads") -> list[dict]:
                 }
             )
     return found
+
+
+def scan_untracked_manga(download_root: str = "downloads") -> list[dict]:
+    """Scan download_root for manga directories without .mxs_meta.json source URL."""
+    if not os.path.isdir(download_root):
+        return []
+    untracked: list[dict] = []
+    for entry in sorted(os.listdir(download_root)):
+        if entry.startswith("."):
+            continue
+        manga_dir = os.path.join(download_root, entry)
+        if not os.path.isdir(manga_dir):
+            continue
+        meta = load_manga_meta(manga_dir)
+        url = meta.get("url")
+        if not (isinstance(url, str) and url.strip()):
+            untracked.append({"title": entry, "manga_dir": manga_dir})
+    return untracked
+
+
+def search_manga_by_title(
+    title: str,
+    base_site: str = "https://mxs12.cc",
+    timeout: int = 15,
+) -> list[dict]:
+    """Search manga on site via /search?keyword=<title> and return candidate matches."""
+    search_url = urljoin(f"{base_site.rstrip('/')}/", "search")
+    headers = build_headers(referer=base_site)
+    with create_session(pool_size=4, headers=headers) as session:
+        res = session.get(search_url, params={"keyword": title}, timeout=timeout)
+        res.raise_for_status()
+
+    soup = _make_soup(res.text)
+    candidates: list[dict] = []
+    seen_urls: set[str] = set()
+
+    for a in soup.find_all("a", href=re.compile(r"/book/\d+")):
+        href = a.get("href", "").strip()
+        if not href:
+            continue
+        full_url = urljoin(f"{base_site.rstrip('/')}/", href)
+        if full_url in seen_urls:
+            continue
+
+        cand_title = (
+            a.get("title")
+            or a.get_text(" ", strip=True)
+            or ""
+        ).strip()
+        if not cand_title and a.parent:
+            title_el = a.parent.find(["h2", "h3", "h4", "p", "span"])
+            if title_el:
+                cand_title = title_el.get_text(" ", strip=True)
+
+        seen_urls.add(full_url)
+        candidates.append(
+            {
+                "raw_title": cand_title,
+                "clean_title": clean_filename(cand_title) if cand_title else "",
+                "url": full_url,
+            }
+        )
+    return candidates
+
+
+def resolve_manga_url_by_title(
+    folder_name: str,
+    base_site: str = "https://mxs12.cc",
+    timeout: int = 15,
+) -> str | None:
+    """Resolve a local manga folder name to its book URL if uniquely matched."""
+    candidates = search_manga_by_title(folder_name, base_site=base_site, timeout=timeout)
+    if not candidates:
+        return None
+
+    target_norm = clean_filename(folder_name).lower()
+    for cand in candidates:
+        if cand["clean_title"].lower() == target_norm:
+            return cand["url"]
+
+    if len(candidates) == 1:
+        return candidates[0]["url"]
+
+    return None
 
 
 def _is_chapter_cached(chapter_url: str, save_dir: str, meta: dict) -> tuple[bool, int]:
