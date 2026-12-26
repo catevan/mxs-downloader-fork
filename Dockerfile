@@ -2,26 +2,23 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# 设置环境变量
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     LANG=C.UTF-8
 
-# 安装必要依赖
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    python3-dev \
-    && rm -rf /var/lib/apt/lists/*
+# 先安装依赖以充分利用 Docker 层缓存（使用预编译 wheel，无需 gcc）
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-# 安装 Python 库
-RUN pip install --no-cache-dir streamlit requests beautifulsoup4 lxml
-
-# 复制当前目录代码
+# 复制应用代码
 COPY . .
 
-# 创建 downloads 挂载目录
-RUN mkdir -p downloads
+# 创建挂载目录并放开权限以兼容 NAS 非 root UID/GID 运行
+RUN mkdir -p downloads && chmod 777 downloads
 
 EXPOSE 8501
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health')" || exit 1
 
 ENTRYPOINT ["streamlit", "run", "web_app.py", "--server.port=8501", "--server.address=0.0.0.0"]

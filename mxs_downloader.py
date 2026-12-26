@@ -1,126 +1,138 @@
 # -*- coding: utf-8 -*-
 # author: dddinmx
 
-import requests
+import argparse
 import os
-import time
-from bs4 import BeautifulSoup
-import concurrent.futures
+import sys
 from tqdm import tqdm
-import zipfile
+
+from core import (
+    build_headers,
+    download_chapter,
+    download_cover,
+    fetch_manga_info,
+    package_manga,
+)
 
 # 控制台颜色
-green = "\033[1;32m"
-red = "\033[1;31m"
-dark_gray = "\033[1;30m"
-light_red = "\033[91m"
-reset = "\033[0;0m"
+GREEN = "\033[1;32m"
+RED = "\033[1;31m"
+DARK_GRAY = "\033[1;30m"
+LIGHT_RED = "\033[91m"
+RESET = "\033[0;0m"
 
-def safe_print(*args, **kwargs):
-    print(*args, **kwargs)
 
-def download_image(session, img_url, save_path, retries=3):
-    for attempt in range(retries):
-        try:
-            with session.get(img_url, stream=True, timeout=15) as response:
-                if response.status_code == 200:
-                    with open(save_path, 'wb') as f:
-                        for chunk in response.iter_content(2048):
-                            f.write(chunk)
-                    return True
-                else:
-                    print("\n"+red + "[+] " + reset+f"图片请求失败，第{attempt+1}次重试。")
-        except Exception as e:
-            print("\n"+red + "[+] " + reset+f"图片请求失败，第{attempt+1}次重试。")
-        if attempt < retries - 1:
-            time.sleep(2 ** attempt)
-    print("\n"+red + "[+] " + reset+f"图片多次尝试失败: {os.path.basename(save_path)}")
-    return False
-
-def download_images_concurrently(session, img_urls, save_dir, max_workers=2):
-    os.makedirs(save_dir, exist_ok=True)
-    tasks = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = []
-        for img_idx, img_url in enumerate(img_urls, start=1):
-            img_name = f"{img_idx:02d}.jpg"
-            img_path = os.path.join(save_dir, img_name)
-            future = executor.submit(download_image, session, img_url, img_path)
-            futures.append(future)
-
-        for _ in tqdm(concurrent.futures.as_completed(futures), total=len(futures), desc=f"", ncols=70):
-            pass
-
-def zip_downloaded_folder(folder_path, zip_path):
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-        for root, _, files in os.walk(folder_path):
-            for file in files:
-                abs_path = os.path.join(root, file)
-                rel_path = os.path.relpath(abs_path, os.path.dirname(folder_path))
-                zipf.write(abs_path, rel_path)
-
-def main():
-    url = input("\n输入漫画地址: ")
-    cid = url.strip('/').split('/')[-1]
-    cover_url = f"https://www.wzd1.cc/static/upload/book/{cid}/cover.jpg"
-    base_url = "https://mxs12.cc"
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    }
-
-    response = requests.get(url, timeout=5)
-    soup = BeautifulSoup(response.text, 'html.parser')
-    title = soup.find('h1').text.strip()
-
-    links = soup.select('ul#detail-list-select li a')
-    chapter_urls = [base_url + a['href'] for a in links]
-
-    response = requests.get(cover_url, timeout=10)
-    if response.status_code == 200:
-        with open('cover.jpg', 'wb') as f:
-            f.write(response.content)
-
-    with requests.Session() as session:
-        for idx, url in enumerate(chapter_urls, start=1):
-            folder_name = f"{idx:02d}"
-            save_dir = os.path.join(title, folder_name)
-
-            safe_print("\n" + green + "[+] " + reset + save_dir)
-
-            for attempt in range(3):
-                try:
-                    response = session.get(url, timeout=10, headers=headers)
-                    response.raise_for_status()
-                    soup = BeautifulSoup(response.text, 'html.parser')
-                    img_tags = soup.find_all('img', class_='lazy')
-                    img_urls = [img['data-original'] for img in img_tags if img.has_attr('data-original')]
-
-                    download_images_concurrently(session, img_urls, save_dir)
-                    print(f"\r✅ 下载成功" + " " * 20)
-                    break  # 成功则跳出循环
-                except Exception as e:
-                    if attempt < 2:
-                        time.sleep(2 ** attempt)
-                        print("\n"+red + "[+] " + reset +f"重试 {attempt + 1}/3：{save_dir} 请求失败，重试中...")
-                    else:
-                        print("\n"+red + "[+] " + reset + "章节请求超时")
-
-    safe_print("\n" + green + "[+] " + reset + "「下载完成」")
-    zip_path = f"{title}.zip"
-    zip_downloaded_folder(title, zip_path)
-    safe_print(f"✅ 已压缩为: {zip_path}")
-
-if __name__ == "__main__":
-    os.system('cls' if os.name == 'nt' else 'clear')
-    banner = red + r"""
+def print_banner() -> None:
+    os.system("cls" if os.name == "nt" else "clear")
+    banner = RED + r"""
       █████╗ ██████╗ 
      ██╔══██╗██╔══██╗ 
      ███████║██████╔╝  
      ██╔══██║██╔═══╝ 
      ██║  ██║██║  
      ╚═╝  ╚═╝╚═╝ 
-    """ + reset
-    safe_print(banner)
-    safe_print("      author by " + light_red + "dddinmx" + reset + "\n" + dark_gray + "      Github: https://github.com/dddinmx" + reset)
-    safe_print("     「漫画获取」「漫小肆韓漫」" + red + "「18+」" + reset + " https://mxs12.cc" + reset)
+    """ + RESET
+    print(banner)
+    print(
+        "      author by "
+        + LIGHT_RED
+        + "dddinmx"
+        + RESET
+        + "\n"
+        + DARK_GRAY
+        + "      Github: https://github.com/dddinmx"
+        + RESET
+    )
+    print("     「漫画获取」「漫小肆韓漫」" + RED + "「18+」" + RESET + " https://mxs12.cc" + RESET)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="漫小肆漫画下载器 CLI")
+    parser.add_argument("url", nargs="?", help="漫画目录页地址，例如 https://mxs12.cc/book/900")
+    parser.add_argument("-o", "--output", default=".", help="下载保存根目录（默认当前目录）")
+    parser.add_argument("-t", "--threads", type=int, default=4, help="每章并发图片数（默认 4）")
+    parser.add_argument(
+        "-f",
+        "--format",
+        choices=["zip", "cbz", "none"],
+        default="zip",
+        help="下载完成后打包格式（默认 zip）",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    target_url = args.url
+    if not target_url:
+        print_banner()
+        target_url = input("\n输入漫画地址: ").strip()
+
+    if not target_url:
+        print(f"{RED}[!] 未输入漫画地址{RESET}")
+        sys.exit(1)
+
+    try:
+        info = fetch_manga_info(target_url)
+    except Exception as exc:
+        print(f"{RED}[!] 解析漫画目录失败: {exc}{RESET}")
+        sys.exit(1)
+
+    manga_dir = os.path.join(args.output, info.title)
+    os.makedirs(manga_dir, exist_ok=True)
+    print(f"\n{GREEN}[+]{RESET} 《{info.title}》共 {len(info.chapter_urls)} 章")
+
+    if download_cover(info.cover_url, manga_dir, referer=info.url):
+        print(f"{GREEN}[+]{RESET} 封面已保存至 {os.path.join(manga_dir, 'cover.*')}")
+
+    headers = build_headers(referer=info.url)
+    pad_width = max(3, len(str(len(info.chapter_urls))))
+    failed_chapters: list[tuple[int, str]] = []
+
+    for idx, chapter_url in enumerate(info.chapter_urls, start=1):
+        folder_name = f"{idx:0{pad_width}d}"
+        save_dir = os.path.join(manga_dir, folder_name)
+
+        pbar = tqdm(
+            total=0,
+            desc=f"[{idx}/{len(info.chapter_urls)}] {folder_name}",
+            ncols=75,
+            leave=True,
+        )
+
+        def on_img(ok: bool) -> None:
+            pbar.update(1)
+
+        # 先获取章节信息再更新 tqdm total 较为复杂，此处按完成数动态推进并在结束时汇报
+        result = download_chapter(
+            chapter_url=chapter_url,
+            chapter_idx=idx,
+            save_dir=save_dir,
+            headers=headers,
+            img_threads=args.threads,
+            on_image_done=on_img,
+        )
+        pbar.total = result.total_images
+        pbar.refresh()
+        pbar.close()
+
+        if result.is_success:
+            tqdm.write(f"  ✅ {folder_name} 下载完成 ({result.succeeded_images}/{result.total_images})")
+        else:
+            reason = result.error or f"失败 {result.failed_images}/{result.total_images} 张"
+            failed_chapters.append((idx, reason))
+            tqdm.write(f"  {RED}❌ {folder_name} 存在异常: {reason}{RESET}")
+
+    print(f"\n{GREEN}[+]{RESET} 「下载任务结束」")
+    if failed_chapters:
+        print(f"{RED}[!] 以下章节未完全成功:{RESET}")
+        for ch_idx, reason in failed_chapters:
+            print(f"    - 第 {ch_idx} 章: {reason}")
+
+    if args.format != "none":
+        archive_path = package_manga(manga_dir, output_dir=args.output, fmt=args.format)
+        print(f"✅ 已打包为: {archive_path}")
+
+
+if __name__ == "__main__":
     main()
