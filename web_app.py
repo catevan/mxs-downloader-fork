@@ -103,7 +103,7 @@ class BackgroundTaskManager:
     def __init__(self, history_path: str) -> None:
         self._history_path = history_path
         self._lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="manga-bg")
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="manga-bg")
         self._stop_events: dict[str, threading.Event] = {}
         self._tasks: dict[str, TaskRecord] = self._load_history()
         self._auto_resume_tasks()
@@ -726,15 +726,17 @@ tab1, tab2, tab3 = st.tabs(["🎯 单本下载", "📦 批量全自动采集", "
 
 # --- 模式1：单本下载 ---
 with tab1:
-    url_input = st.text_input("输入漫画目录页链接", placeholder="https://mxs12.cc/book/900")
+    url_input = st.text_input("输入漫画目录页链接或 ID", placeholder="https://mxs12.cc/book/900 或直接输入 900")
     if st.button("加入后台队列", type="primary"):
-        if not url_input.strip():
-            st.warning("请输入有效的漫画目录页链接")
+        raw_input = url_input.strip()
+        if not raw_input:
+            st.warning("请输入有效的漫画目录页链接或 ID")
         else:
+            target_url = urljoin(f"{base_site}/", f"book/{raw_input}") if raw_input.isdigit() else raw_input
             tid = manager.submit_single(
-                url_input.strip(), c_threads, i_threads, save_cover, archive_fmt, incremental
+                target_url, c_threads, i_threads, save_cover, archive_fmt, incremental
             )
-            st.success(f"已提交后台任务 `{tid}`，即使刷新或关闭页面也会继续在服务端运行。")
+            st.success(f"已提交后台任务 `{tid}`（`{target_url}`），即使刷新或关闭页面也会继续在服务端运行。")
 
 # --- 模式2：批量采集 ---
 with tab2:
