@@ -29,18 +29,19 @@ TASK_HISTORY_FILE = os.path.join(DOWNLOAD_ROOT, ".task_history.json")
 @dataclass
 class TaskRecord:
     task_id: str
-    kind: str  # "single" | "batch"
+    kind: str  # "single" | "batch" | "update" | "untracked"
     label: str
     status: str = "queued"  # queued | running | completed | partial | failed | cancelled | interrupted
     progress: float = 0.0
     detail: str = "等待执行..."
     logs: list[str] = field(default_factory=list)
+    params: dict = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     updated_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
 class BackgroundTaskManager:
-    """进程级后台任务调度器，支持断点持久化与浏览器刷新重连。"""
+    """进程级后台任务调度器，支持断点持久化、重启自动恢复与浏览器刷新重连。"""
 
     def __init__(self, history_path: str) -> None:
         self._history_path = history_path
@@ -48,6 +49,7 @@ class BackgroundTaskManager:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="manga-bg")
         self._stop_events: dict[str, threading.Event] = {}
         self._tasks: dict[str, TaskRecord] = self._load_history()
+        self._auto_resume_tasks()
 
     def _load_history(self) -> dict[str, TaskRecord]:
         if not os.path.exists(self._history_path):
@@ -57,14 +59,87 @@ class BackgroundTaskManager:
                 raw = json.load(f)
             tasks: dict[str, TaskRecord] = {}
             for item in raw:
+                item.setdefault("params", {})
                 rec = TaskRecord(**item)
-                if rec.status in ("queued", "running"):
+                if rec.status in ("queued", "running") and not rec.params:
                     rec.status = "interrupted"
-                    rec.detail = "服务重启导致任务中断，可重新提交以增量续传"
+                    rec.detail = "服务重启导致任务中断（缺少参数，无法自动恢复）"
                 tasks[rec.task_id] = rec
             return tasks
         except Exception:
             return {}
+
+    def _auto_resume_tasks(self) -> None:
+        to_resume: list[tuple[str, TaskRecord, threading.Event]] = []
+        with self._lock:
+            for tid, rec in self._tasks.items():
+                if rec.status in ("queued", "running") and rec.params:
+                    rec.status = "queued"
+                    rec.detail = "服务重启后自动恢复排队..."
+                    rec.logs.append(f"🔄 [{datetime.now().strftime('%H:%M:%S')}] 检测到服务重启，自动恢复执行...")
+                    rec.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    ev = threading.Event()
+                    self._stop_events[tid] = ev
+                    to_resume.append((tid, rec, ev))
+            if to_resume:
+                self._save_history_locked()
+
+        for tid, rec, ev in to_resume:
+            self._dispatch_task(tid, rec.kind, dict(rec.params), ev)
+
+    def _dispatch_task(self, task_id: str, kind: str, params: dict, stop_event: threading.Event) -> None:
+        if kind == "single":
+            self._executor.submit(
+                self._run_single,
+                task_id,
+                params["target_url"],
+                params["c_threads"],
+                params["i_threads"],
+                params["save_cover"],
+                params["archive_fmt"],
+                params.get("incremental", True),
+                stop_event,
+            )
+        elif kind == "batch":
+            self._executor.submit(
+                self._run_batch,
+                task_id,
+                params["base_site"],
+                params["start_id"],
+                params["end_id"],
+                params.get("next_id", params["start_id"]),
+                params["c_threads"],
+                params["i_threads"],
+                params["save_cover"],
+                params["archive_fmt"],
+                params.get("incremental", True),
+                stop_event,
+            )
+        elif kind == "update":
+            self._executor.submit(
+                self._run_update_check,
+                task_id,
+                params["manga_items"],
+                params.get("next_idx", 0),
+                params["c_threads"],
+                params["i_threads"],
+                params["save_cover"],
+                params["archive_fmt"],
+                stop_event,
+            )
+        elif kind == "untracked":
+            self._executor.submit(
+                self._run_untracked_update,
+                task_id,
+                params["untracked_items"],
+                params.get("next_idx", 0),
+                params["base_site"],
+                params["c_threads"],
+                params["i_threads"],
+                params["save_cover"],
+                params["archive_fmt"],
+                stop_event,
+            )
 
     def _save_history_locked(self) -> None:
         os.makedirs(os.path.dirname(self._history_path), exist_ok=True)
@@ -83,6 +158,7 @@ class BackgroundTaskManager:
         progress: float | None = None,
         detail: str | None = None,
         log: str | None = None,
+        param_updates: dict | None = None,
     ) -> None:
         with self._lock:
             rec = self._tasks.get(task_id)
@@ -98,6 +174,8 @@ class BackgroundTaskManager:
                 rec.logs.append(log)
                 if len(rec.logs) > 200:
                     rec.logs = rec.logs[-200:]
+            if param_updates:
+                rec.params.update(param_updates)
             rec.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self._save_history_locked()
 
@@ -112,24 +190,22 @@ class BackgroundTaskManager:
     ) -> str:
         task_id = uuid.uuid4().hex[:8]
         stop_event = threading.Event()
-        rec = TaskRecord(task_id=task_id, kind="single", label=f"单本: {target_url}")
+        params = {
+            "target_url": target_url,
+            "c_threads": c_threads,
+            "i_threads": i_threads,
+            "save_cover": save_cover,
+            "archive_fmt": archive_fmt,
+            "incremental": incremental,
+        }
+        rec = TaskRecord(task_id=task_id, kind="single", label=f"单本: {target_url}", params=params)
 
         with self._lock:
             self._tasks[task_id] = rec
             self._stop_events[task_id] = stop_event
             self._save_history_locked()
 
-        self._executor.submit(
-            self._run_single,
-            task_id,
-            target_url,
-            c_threads,
-            i_threads,
-            save_cover,
-            archive_fmt,
-            incremental,
-            stop_event,
-        )
+        self._dispatch_task(task_id, "single", params, stop_event)
         return task_id
 
     def _run_single(
@@ -208,26 +284,25 @@ class BackgroundTaskManager:
     ) -> str:
         task_id = uuid.uuid4().hex[:8]
         stop_event = threading.Event()
-        rec = TaskRecord(task_id=task_id, kind="batch", label=f"批量: ID {start_id} ~ {end_id}")
+        params = {
+            "base_site": base_site,
+            "start_id": start_id,
+            "end_id": end_id,
+            "next_id": start_id,
+            "c_threads": c_threads,
+            "i_threads": i_threads,
+            "save_cover": save_cover,
+            "archive_fmt": archive_fmt,
+            "incremental": incremental,
+        }
+        rec = TaskRecord(task_id=task_id, kind="batch", label=f"批量: ID {start_id} ~ {end_id}", params=params)
 
         with self._lock:
             self._tasks[task_id] = rec
             self._stop_events[task_id] = stop_event
             self._save_history_locked()
 
-        self._executor.submit(
-            self._run_batch,
-            task_id,
-            base_site,
-            start_id,
-            end_id,
-            c_threads,
-            i_threads,
-            save_cover,
-            archive_fmt,
-            incremental,
-            stop_event,
-        )
+        self._dispatch_task(task_id, "batch", params, stop_event)
         return task_id
 
     def _run_batch(
@@ -236,6 +311,7 @@ class BackgroundTaskManager:
         base_site: str,
         start_id: int,
         end_id: int,
+        resume_id: int,
         c_threads: int,
         i_threads: int,
         save_cover: bool,
@@ -243,10 +319,11 @@ class BackgroundTaskManager:
         incremental: bool,
         stop_event: threading.Event,
     ) -> None:
-        self._update_task(task_id, status="running", progress=0.0, detail="准备启动批量采集...")
+        self._update_task(task_id, status="running", detail="准备启动批量采集...")
         total_books = end_id - start_id + 1
 
-        for idx, b_id in enumerate(range(start_id, end_id + 1)):
+        for b_id in range(max(start_id, resume_id), end_id + 1):
+            idx = b_id - start_id
             if stop_event.is_set():
                 self._update_task(task_id, status="cancelled", detail="批量任务已手动停止", log="⏹️ 任务中止")
                 return
@@ -256,6 +333,7 @@ class BackgroundTaskManager:
                 task_id,
                 progress=idx / total_books,
                 detail=f"总体进度 {idx}/{total_books} | 正在处理 ID {b_id}",
+                param_updates={"next_id": b_id},
             )
 
             try:
@@ -276,11 +354,26 @@ class BackgroundTaskManager:
                     msg = f"✅ ID {b_id} 《{title}》成功（{len(results)} 章，跳过 {skipped} 章）{extra}"
                 else:
                     msg = f"⚠️ ID {b_id} 《{title}》部分完成（{len(failed)}/{len(results)} 章异常）{extra}"
-                self._update_task(task_id, progress=(idx + 1) / total_books, log=msg)
+                self._update_task(
+                    task_id,
+                    progress=(idx + 1) / total_books,
+                    log=msg,
+                    param_updates={"next_id": b_id + 1},
+                )
             except ValueError as exc:
-                self._update_task(task_id, progress=(idx + 1) / total_books, log=f"⚠️ ID {b_id} 跳过: {exc}")
+                self._update_task(
+                    task_id,
+                    progress=(idx + 1) / total_books,
+                    log=f"⚠️ ID {b_id} 跳过: {exc}",
+                    param_updates={"next_id": b_id + 1},
+                )
             except Exception as exc:
-                self._update_task(task_id, progress=(idx + 1) / total_books, log=f"❌ ID {b_id} 出错: {exc}")
+                self._update_task(
+                    task_id,
+                    progress=(idx + 1) / total_books,
+                    log=f"❌ ID {b_id} 出错: {exc}",
+                    param_updates={"next_id": b_id + 1},
+                )
 
             if idx < total_books - 1 and not stop_event.is_set():
                 time.sleep(2)
@@ -297,40 +390,41 @@ class BackgroundTaskManager:
     ) -> str:
         task_id = uuid.uuid4().hex[:8]
         stop_event = threading.Event()
-        rec = TaskRecord(task_id=task_id, kind="update", label=f"追更检查: 共 {len(manga_items)} 本")
+        params = {
+            "manga_items": manga_items,
+            "next_idx": 0,
+            "c_threads": c_threads,
+            "i_threads": i_threads,
+            "save_cover": save_cover,
+            "archive_fmt": archive_fmt,
+        }
+        rec = TaskRecord(task_id=task_id, kind="update", label=f"追更检查: 共 {len(manga_items)} 本", params=params)
 
         with self._lock:
             self._tasks[task_id] = rec
             self._stop_events[task_id] = stop_event
             self._save_history_locked()
 
-        self._executor.submit(
-            self._run_update_check,
-            task_id,
-            manga_items,
-            c_threads,
-            i_threads,
-            save_cover,
-            archive_fmt,
-            stop_event,
-        )
+        self._dispatch_task(task_id, "update", params, stop_event)
         return task_id
 
     def _run_update_check(
         self,
         task_id: str,
         manga_items: list[dict],
+        start_idx: int,
         c_threads: int,
         i_threads: int,
         save_cover: bool,
         archive_fmt: str,
         stop_event: threading.Event,
     ) -> None:
-        self._update_task(task_id, status="running", progress=0.0, detail="开始扫描已下载漫画更新...")
+        self._update_task(task_id, status="running", detail="开始扫描已下载漫画更新...")
         total_books = len(manga_items)
         updated_books = 0
 
-        for idx, item in enumerate(manga_items):
+        for idx in range(max(0, start_idx), total_books):
+            item = manga_items[idx]
             if stop_event.is_set():
                 self._update_task(task_id, status="cancelled", detail="追更任务已手动停止", log="⏹️ 任务中止")
                 return
@@ -341,6 +435,7 @@ class BackgroundTaskManager:
                 task_id,
                 progress=idx / total_books if total_books else 1.0,
                 detail=f"检查进度 {idx}/{total_books} | 正在检查《{title_hint}》",
+                param_updates={"next_idx": idx},
             )
 
             try:
@@ -367,9 +462,19 @@ class BackgroundTaskManager:
                 else:
                     msg = f"✔️ 《{title}》已是最新（共 {skipped} 章）"
 
-                self._update_task(task_id, progress=(idx + 1) / total_books, log=msg)
+                self._update_task(
+                    task_id,
+                    progress=(idx + 1) / total_books,
+                    log=msg,
+                    param_updates={"next_idx": idx + 1},
+                )
             except Exception as exc:
-                self._update_task(task_id, progress=(idx + 1) / total_books, log=f"❌ 《{title_hint}》检查失败: {exc}")
+                self._update_task(
+                    task_id,
+                    progress=(idx + 1) / total_books,
+                    log=f"❌ 《{title_hint}》检查失败: {exc}",
+                    param_updates={"next_idx": idx + 1},
+                )
 
             if idx < total_books - 1 and not stop_event.is_set():
                 time.sleep(1.5)
@@ -392,10 +497,20 @@ class BackgroundTaskManager:
     ) -> str:
         task_id = uuid.uuid4().hex[:8]
         stop_event = threading.Event()
+        params = {
+            "untracked_items": untracked_items,
+            "next_idx": 0,
+            "base_site": base_site,
+            "c_threads": c_threads,
+            "i_threads": i_threads,
+            "save_cover": save_cover,
+            "archive_fmt": archive_fmt,
+        }
         rec = TaskRecord(
             task_id=task_id,
-            kind="update",
+            kind="untracked",
             label=f"按书名搜索追更: 共 {len(untracked_items)} 本",
+            params=params,
         )
 
         with self._lock:
@@ -403,23 +518,14 @@ class BackgroundTaskManager:
             self._stop_events[task_id] = stop_event
             self._save_history_locked()
 
-        self._executor.submit(
-            self._run_untracked_update,
-            task_id,
-            untracked_items,
-            base_site,
-            c_threads,
-            i_threads,
-            save_cover,
-            archive_fmt,
-            stop_event,
-        )
+        self._dispatch_task(task_id, "untracked", params, stop_event)
         return task_id
 
     def _run_untracked_update(
         self,
         task_id: str,
         untracked_items: list[dict],
+        start_idx: int,
         base_site: str,
         c_threads: int,
         i_threads: int,
@@ -427,11 +533,12 @@ class BackgroundTaskManager:
         archive_fmt: str,
         stop_event: threading.Event,
     ) -> None:
-        self._update_task(task_id, status="running", progress=0.0, detail="开始按本地文件夹名搜索匹配...")
+        self._update_task(task_id, status="running", detail="开始按本地文件夹名搜索匹配...")
         total_books = len(untracked_items)
         matched_books = 0
 
-        for idx, item in enumerate(untracked_items):
+        for idx in range(max(0, start_idx), total_books):
+            item = untracked_items[idx]
             if stop_event.is_set():
                 self._update_task(task_id, status="cancelled", detail="搜索追更任务已手动停止", log="⏹️ 任务中止")
                 return
@@ -441,6 +548,7 @@ class BackgroundTaskManager:
                 task_id,
                 progress=idx / total_books if total_books else 1.0,
                 detail=f"搜索进度 {idx}/{total_books} | 正在搜索《{folder_title}》",
+                param_updates={"next_idx": idx},
             )
 
             try:
@@ -450,6 +558,7 @@ class BackgroundTaskManager:
                         task_id,
                         progress=(idx + 1) / total_books,
                         log=f"⚠️ 《{folder_title}》未找到唯一匹配结果，请用单本下载手动绑定一次",
+                        param_updates={"next_idx": idx + 1},
                     )
                     continue
 
@@ -467,12 +576,18 @@ class BackgroundTaskManager:
                 downloaded_now = sum(1 for r in results if not r.skipped and r.is_success)
                 extra = f" | 已打包: {os.path.basename(archive_path)}" if archive_path else ""
                 msg = f"✅ 《{title}》匹配成功 ({matched_url})，同步 {downloaded_now} 章{extra}"
-                self._update_task(task_id, progress=(idx + 1) / total_books, log=msg)
+                self._update_task(
+                    task_id,
+                    progress=(idx + 1) / total_books,
+                    log=msg,
+                    param_updates={"next_idx": idx + 1},
+                )
             except Exception as exc:
                 self._update_task(
                     task_id,
                     progress=(idx + 1) / total_books,
                     log=f"❌ 《{folder_title}》搜索/更新失败: {exc}",
+                    param_updates={"next_idx": idx + 1},
                 )
 
             if idx < total_books - 1 and not stop_event.is_set():
@@ -484,6 +599,24 @@ class BackgroundTaskManager:
             progress=1.0,
             detail=f"按书名搜索追更完成（共 {total_books} 本，成功匹配 {matched_books} 本）",
         )
+
+    def retry_task(self, task_id: str) -> bool:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec or not rec.params or rec.status in ("queued", "running"):
+                return False
+            rec.status = "queued"
+            rec.detail = "已重新加入后台队列..."
+            rec.logs.append(f"🔁 [{datetime.now().strftime('%H:%M:%S')}] 手动恢复/重试任务...")
+            rec.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ev = threading.Event()
+            self._stop_events[task_id] = ev
+            params = dict(rec.params)
+            kind = rec.kind
+            self._save_history_locked()
+
+        self._dispatch_task(task_id, kind, params, ev)
+        return True
 
     def cancel_task(self, task_id: str) -> None:
         with self._lock:
@@ -651,6 +784,10 @@ else:
             if t.status in ("queued", "running"):
                 if c2.button("⏹️ 停止", key=f"stop_{t.task_id}"):
                     manager.cancel_task(t.task_id)
+                    st.rerun()
+            elif t.params and t.status in ("failed", "cancelled", "interrupted", "partial"):
+                if c2.button("🔁 重试", key=f"retry_{t.task_id}"):
+                    manager.retry_task(t.task_id)
                     st.rerun()
             st.progress(t.progress)
             if t.logs:
