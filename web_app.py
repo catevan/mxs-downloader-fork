@@ -876,18 +876,17 @@ with tab3:
 st.divider()
 head_col1, head_col2, head_col3 = st.columns([4, 1, 1])
 head_col1.subheader("📋 后台任务队列与持久化记录")
-if head_col2.button("🔄 手动刷新"):
-    st.rerun()
-if head_col3.button("🧹 清理已结束"):
-    manager.clear_finished()
-    st.rerun()
+head_col2.button("🔄 手动刷新", key="manual_refresh_btn")
+head_col3.button("🧹 清理已结束", key="clear_finished_btn", on_click=manager.clear_finished)
 
-tasks = manager.list_tasks()
-has_active = any(t.status in ("queued", "running") for t in tasks)
 
-if not tasks:
-    st.info("暂无后台任务记录。")
-else:
+@st.fragment(run_every=2 if auto_refresh else None)
+def render_task_monitor() -> None:
+    tasks = manager.list_tasks()
+    if not tasks:
+        st.info("暂无后台任务记录。")
+        return
+
     STATUS_BADGE = {
         "queued": "🕒 排队中",
         "running": "🚀 运行中",
@@ -904,18 +903,23 @@ else:
             c1.markdown(f"**{badge}** | `{t.task_id}` | {t.label}")
             c1.caption(f"{t.detail}（更新于 {t.updated_at}）")
             if t.status in ("queued", "running"):
-                if c2.button("⏹️ 停止", key=f"stop_{t.task_id}"):
-                    manager.cancel_task(t.task_id)
-                    st.rerun()
+                c2.button(
+                    "⏹️ 停止",
+                    key=f"stop_{t.task_id}",
+                    on_click=manager.cancel_task,
+                    args=(t.task_id,),
+                )
             elif t.params and t.status in ("failed", "cancelled", "interrupted", "partial"):
-                if c2.button("🔁 重试", key=f"retry_{t.task_id}"):
-                    manager.retry_task(t.task_id)
-                    st.rerun()
+                c2.button(
+                    "🔁 重试",
+                    key=f"retry_{t.task_id}",
+                    on_click=manager.retry_task,
+                    args=(t.task_id,),
+                )
             st.progress(t.progress)
             if t.logs:
                 with st.expander(f"查看执行日志（最近 {len(t.logs)} 条）", expanded=(t.status == "running")):
                     st.text("\n".join(t.logs[-30:]))
 
-if has_active and auto_refresh:
-    time.sleep(2)
-    st.rerun()
+
+render_task_monitor()
